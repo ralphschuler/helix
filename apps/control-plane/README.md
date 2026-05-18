@@ -1,14 +1,31 @@
 # @helix/control-plane
 
-SaaS API, control-plane application, and v1 `/admin` UI shell.
+SaaS API and control-plane application for customer workspaces, admin operations, browser APIs, and public machine APIs.
+
+## Route topology
+
+- `/` is the authenticated customer workspace for B2B project users. It exposes project-scoped sections for jobs, workflows, processors, schedules, streams, API keys, billing, and project settings.
+- `/admin` is the privileged admin/operator interface for tenant, project, user/RBAC, billing, processor, job, workflow, schedule, stream, replay/DLQ, audit, storage, quota, health, and settings operations.
+- `/browser/api/v1` is reserved for customer browser APIs that use browser auth, CSRF/origin checks for mutations, and project-scoped permissions.
+- `/admin/api/v1` is reserved for privileged admin browser APIs that use browser auth, CSRF/origin checks for mutations, and admin/operator permissions.
+- `/api/v1` remains the public machine API namespace for project API keys, agent tokens, workflow/job streams, processors, and SDK clients. Keep it separate from browser-only APIs.
+
+Dangerous controls are visible but gated with blocker reasons until backend safety, permission, audit, and state-machine support exists. Do not present replay, DLQ mutation, processor steering, quota override, storage credential rotation, or billing entitlement override controls as enabled unless their backing safety model exists.
+
+Related decisions:
+
+- `docs/adr/0002-ssr-and-route-data-loading.md` covers React streaming SSR, TanStack Router loaders, and React Query hydration.
+- `docs/adr/0003-auth-and-iam-boundaries.md` covers browser auth, Stytch seam, IAM permissions, CSRF/origin checks, and separate machine auth.
+- `docs/adr/0007-admin-safety-and-operations-surface.md` covers privileged `/admin` operations and disabled dangerous controls.
 
 ## Implemented shell
 
 - Hono app factory with `GET /health`.
+- Server-protected `/` customer workspace route rendered by React streaming SSR.
 - Server-protected `/admin` route rendered by React streaming SSR.
 - Browser auth provider boundary with deterministic mock sessions and Stytch adapter seam.
 - Strict browser origin defaults plus double-submit CSRF checks for browser-authenticated mutations.
-- TanStack Router route for `/admin`.
+- TanStack Router routes for `/` and `/admin`.
 - React Query route data prefetch plus dehydrated state for client hydration.
 - Vite client and SSR entry points.
 - Repo-owned SQL migration runner plus tenant/org/project/audit/retention base schema.
@@ -41,6 +58,12 @@ yarn workspace @helix/control-plane test -- job-stream
 yarn workspace @helix/control-plane test -- stream-auth
 yarn workspace @helix/control-plane test -- streams
 yarn workspace @helix/control-plane test -- workflow-checkpoints
+# focused browser shell checks:
+yarn workspace @helix/control-plane test -- admin-ssr
+yarn workspace @helix/control-plane test -- admin-hydration
+yarn workspace @helix/control-plane test -- auth
+yarn workspace @helix/control-plane test -- control-pane-overview-api
+yarn workspace @helix/control-plane test -- action-gating
 yarn workspace @helix/control-plane check
 yarn workspace @helix/control-plane lint
 ```
