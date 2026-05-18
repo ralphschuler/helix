@@ -244,6 +244,12 @@ export const controlPaneSections: readonly ControlPaneSection[] = [
       ...(id === 'replay-dlq'
         ? [blockedAction('mutate-dlq', 'Mutate DLQ entry', 'admin', adminRead, 'Disabled until DLQ mutations have confirmation, authorization, and audit flows.')]
         : []),
+      ...(id === 'admin-billing'
+        ? [blockedAction('override-billing-entitlement', 'Override billing entitlement', 'admin', adminRead, 'Disabled until billing entitlement override policy and audit requirements are implemented.')]
+        : []),
+      ...(id === 'storage'
+        ? [blockedAction('rotate-storage-credentials', 'Rotate storage credentials', 'admin', adminRead, 'Disabled until storage credential rotation is backed by isolation, confirmation, and audit flows.')]
+        : []),
       ...(id === 'quotas'
         ? [blockedAction('override-quota', 'Override tenant quota', 'admin', adminRead, 'Disabled until quota override policy and audit requirements are implemented.')]
         : []),

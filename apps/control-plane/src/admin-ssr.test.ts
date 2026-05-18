@@ -14,9 +14,13 @@ const requiredAdminSections = [
   { path: '/admin/jobs', label: 'Jobs', heading: 'Jobs' },
   { path: '/admin/workflows', label: 'Workflows', heading: 'Workflows' },
   { path: '/admin/schedules', label: 'Schedules', heading: 'Schedules' },
+  { path: '/admin/streams', label: 'Streams', heading: 'Streams' },
   { path: '/admin/replay-dlq', label: 'Replay/DLQ', heading: 'Replay/DLQ' },
   { path: '/admin/audit', label: 'Audit', heading: 'Audit' },
   { path: '/admin/settings', label: 'Settings', heading: 'Settings' },
+  { path: '/admin/storage', label: 'Storage', heading: 'Storage' },
+  { path: '/admin/quotas', label: 'Quotas', heading: 'Quotas' },
+  { path: '/admin/health', label: 'Health', heading: 'Health' },
 ] as const;
 
 const dangerousControlLabels = [
@@ -24,6 +28,8 @@ const dangerousControlLabels = [
   'Mutate DLQ entry',
   'Steer processor assignment',
   'Override tenant quota',
+  'Rotate storage credentials',
+  'Override billing entitlement',
 ] as const;
 
 describe('customer workspace SSR route', () => {
@@ -113,7 +119,7 @@ describe('admin SSR route', () => {
       },
     });
     const html = await response.text();
-    const dom = new JSDOM(html);
+    const dom = new JSDOM(html, { url: 'http://localhost/admin' });
 
     try {
       const document = dom.window.document;
@@ -137,6 +143,9 @@ describe('admin SSR route', () => {
         expect(button).toBeDefined();
         expect(button?.hasAttribute('disabled')).toBe(true);
       }
+      expect(document.body.textContent).toContain('Disabled until replay compatibility and side-effect policies are enforced.');
+      expect(document.body.textContent).toContain('Disabled until storage credential rotation is backed by isolation, confirmation, and audit flows.');
+      expect(document.body.textContent).toContain('Disabled until billing entitlement override policy and audit requirements are implemented.');
       expect(document.body.textContent).toContain('Raw payloads and logs are hidden by default.');
     } finally {
       dom.window.close();
@@ -166,7 +175,7 @@ describe('admin SSR route', () => {
       },
     });
     const html = await response.text();
-    const dom = new JSDOM(html);
+    const dom = new JSDOM(html, { url: 'http://localhost/admin/users-rbac' });
 
     try {
       const document = dom.window.document;
