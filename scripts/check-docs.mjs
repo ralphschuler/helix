@@ -106,6 +106,23 @@ const requiredEventPolicySnippets = [
   'Generated artifacts are not produced yet',
 ];
 
+const requiredControlPlaneReadmeSnippets = [
+  '`/` is the authenticated customer workspace',
+  '`/admin` is the privileged admin/operator interface',
+  '`/browser/api/v1`',
+  '`/admin/api/v1`',
+  '`/api/v1`',
+  'Dangerous controls are visible but gated',
+  'yarn workspace @helix/control-plane test -- admin-ssr',
+  'yarn workspace @helix/control-plane test -- admin-hydration',
+  'yarn workspace @helix/control-plane test -- auth',
+  'yarn workspace @helix/control-plane test -- control-pane-overview-api',
+  'yarn workspace @helix/control-plane test -- action-gating',
+  'docs/adr/0002-ssr-and-route-data-loading.md',
+  'docs/adr/0003-auth-and-iam-boundaries.md',
+  'docs/adr/0007-admin-safety-and-operations-surface.md',
+];
+
 function read(path) {
   return readFileSync(path, 'utf8');
 }
@@ -144,6 +161,7 @@ requireFile('docs/adr/README.md');
 requireFile('docs/glossary.md');
 requireFile('docs/architecture-checklist.md');
 requireFile('docs/event-policy.md');
+requireFile('apps/control-plane/README.md');
 
 requireIncludes('README.md', './docs/adr/README.md', 'ADR index link');
 requireIncludes('README.md', './docs/glossary.md', 'glossary link');
@@ -161,6 +179,7 @@ for (const term of requiredGlossaryTerms) {
 
 requireAllIncludes('docs/architecture-checklist.md', requiredChecklistSnippets);
 requireAllIncludes('docs/event-policy.md', requiredEventPolicySnippets);
+requireAllIncludes('apps/control-plane/README.md', requiredControlPlaneReadmeSnippets);
 requireIncludes(
   'docs/adr/0006-event-consistency-and-derived-streams.md',
   '../event-policy.md',
