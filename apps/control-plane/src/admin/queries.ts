@@ -16,6 +16,34 @@ export interface AdminDisabledControl {
   readonly reason: string;
 }
 
+export interface AdminOpsTimelineItem {
+  readonly sequence: number;
+  readonly eventId: string;
+  readonly type: string;
+  readonly status: string;
+  readonly jobId: string | null;
+  readonly workflowId: string | null;
+  readonly runId: string | null;
+  readonly stepId: string | null;
+  readonly occurredAt: string;
+  readonly recordedAt: string;
+  readonly cursor: string;
+}
+
+export interface AdminOpsDashboard {
+  readonly audience: 'admin';
+  readonly tenantId: string;
+  readonly projectId: string;
+  readonly mode: 'read_only';
+  readonly health: {
+    readonly totalEvents: number;
+    readonly failingEvents: number;
+  };
+  readonly timeline: readonly AdminOpsTimelineItem[];
+  readonly nextCursor: string | null;
+  readonly rawDataPolicy: 'Raw payloads and logs are hidden by default.';
+}
+
 export interface AdminOverview {
   readonly heading: 'Helix Admin';
   readonly routeStatus: 'Protected-ready admin route';
@@ -44,6 +72,19 @@ export const adminDisabledControls: readonly AdminDisabledControl[] = listContro
 export function findAdminSectionById(id: string): AdminSection | undefined {
   return adminSections.find((section) => section.id === id);
 }
+
+export const adminOpsDashboardQueryOptions = queryOptions({
+  queryKey: ['admin', 'ops-dashboard'] as const,
+  queryFn: async (): Promise<AdminOpsDashboard> => {
+    const response = await fetch('/admin/api/v1/ops-dashboard');
+
+    if (!response.ok) {
+      throw new Error(`Admin ops dashboard failed to load: ${response.status}`);
+    }
+
+    return (await response.json()) as AdminOpsDashboard;
+  },
+});
 
 export const adminOverviewQueryOptions = queryOptions({
   queryKey: ['admin', 'overview'] as const,

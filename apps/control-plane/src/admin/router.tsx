@@ -7,10 +7,12 @@ import {
   createRouter,
   useLoaderData,
 } from '@tanstack/react-router';
+import { useQuery } from '@tanstack/react-query';
 import type { QueryClient } from '@tanstack/react-query';
 import { permissionCatalog } from '@helix/contracts';
 
 import {
+  adminOpsDashboardQueryOptions,
   adminOverviewQueryOptions,
   findAdminSectionById,
   type AdminOverview,
@@ -127,6 +129,9 @@ function AdminShell({
         <p>{activeSection.summary}</p>
         <p>{overview.rawDataPolicy}</p>
       </section>
+      {activeSection.id === 'jobs' || activeSection.id === 'workflows' || activeSection.id === 'health' ? (
+        <AdminOpsDashboard />
+      ) : null}
       {activeSection.id === 'users-rbac' ? <CustomRoleEditor /> : null}
       <section aria-labelledby="admin-disabled-controls">
         <h2 id="admin-disabled-controls">Disabled steering controls</h2>
@@ -155,6 +160,33 @@ function AdminShell({
         </ul>
       </section>
     </main>
+  );
+}
+
+function AdminOpsDashboard(): React.ReactElement {
+  const dashboard = useQuery(adminOpsDashboardQueryOptions);
+
+  return (
+    <section aria-label="Read-only ops dashboard">
+      <h2>Read-only ops dashboard</h2>
+      <p>Execution timeline uses persisted runtime events; raw payloads and logs stay hidden.</p>
+      {dashboard.data === undefined ? (
+        <p>Execution timeline will load from the admin ops dashboard API.</p>
+      ) : (
+        <>
+          <p>
+            {dashboard.data.health.totalEvents} retained events; {dashboard.data.health.failingEvents} failing events.
+          </p>
+          <ol aria-label="Execution timeline">
+            {dashboard.data.timeline.map((item) => (
+              <li key={item.cursor}>
+                {item.occurredAt}: {item.type} — {item.status}
+              </li>
+            ))}
+          </ol>
+        </>
+      )}
+    </section>
   );
 }
 
