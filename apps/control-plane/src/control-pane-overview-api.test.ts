@@ -56,7 +56,13 @@ describe('control pane overview browser APIs', () => {
     expect(body.sections.map((section: { id: string }) => section.id)).toContain('customer-overview');
     expect(body.sections.map((section: { id: string }) => section.id)).not.toContain('tenants');
     expect(body.sections.every((section: { audience: string }) => ['customer', 'both'].includes(section.audience))).toBe(true);
-    expect(body.sections.flatMap((section: { actions: Array<{ audience: string }> }) => section.actions).every((action: { audience: string }) => ['customer', 'both'].includes(action.audience))).toBe(true);
+    const actions = body.sections.flatMap((section: { actions: Array<{ audience: string; id: string; enabled: boolean; gateReason?: string; missingPermissions?: string[] }> }) => section.actions);
+    expect(actions.every((action: { audience: string }) => ['customer', 'both'].includes(action.audience))).toBe(true);
+    expect(actions.find((action: { id: string }) => action.id === 'create-job')).toMatchObject({
+      enabled: false,
+      gateReason: 'missing_permission',
+      missingPermissions: ['project:write'],
+    });
     expect(collectObjectKeys(body)).not.toEqual(expect.arrayContaining(['payload', 'payloads', 'log', 'logs']));
   });
 
