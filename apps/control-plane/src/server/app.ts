@@ -1422,6 +1422,36 @@ export function createApp(options: CreateAppOptions = {}): Hono<AppEnvironment> 
     context.json(buildAdminControlPaneOverview(context.get('browserAuth'))),
   );
 
+  app.get('/admin/api/v1/ops-dashboard', async (context) => {
+    if (runtimeEventStore === undefined) {
+      return context.json({ error: 'runtime_event_store_not_configured' }, 503);
+    }
+
+    const browserAuth = context.get('browserAuth');
+    const events = await runtimeEventStore.list({
+      tenantId: browserAuth.tenantId,
+      projectId: browserAuth.projectId,
+      limit: 50,
+    });
+    const timeline = events.events
+      .map(toAdminOpsTimelineItem)
+      .sort((left, right) => right.sequence - left.sequence);
+
+    return context.json({
+      audience: 'admin',
+      tenantId: browserAuth.tenantId,
+      projectId: browserAuth.projectId,
+      mode: 'read_only',
+      health: {
+        totalEvents: events.events.length,
+        failingEvents: timeline.filter((item) => item.status === 'failed').length,
+      },
+      timeline,
+      nextCursor: events.nextCursor,
+      rawDataPolicy: 'Raw payloads and logs are hidden by default.',
+    });
+  });
+
   app.get('/admin/api/v1/iam/custom-roles', async (context) => {
     try {
       const customRoles = await customRoleService.listCustomRoles(
@@ -1736,6 +1766,44 @@ function toAuthContext(browserAuth: BrowserAuthContext): AuthContext {
     principal: browserAuth.principal,
     permissions: [...browserAuth.permissions] as Permission[],
   };
+}
+
+function toAdminOpsTimelineItem(row: RuntimeEventStoreRow) {
+  return {
+    sequence: row.sequence,
+    eventId: row.eventId,
+    type: row.eventType,
+    status: readStringPayloadField(row.payload, 'state') ?? readStatusFromEventType(row.eventType),
+    jobId: readStringPayloadField(row.payload, 'jobId'),
+    workflowId: readStringPayloadField(row.payload, 'workflowId'),
+    runId: readStringPayloadField(row.payload, 'runId'),
+    stepId: readStringPayloadField(row.payload, 'stepId'),
+    occurredAt: row.occurredAt.toISOString(),
+    recordedAt: row.recordedAt.toISOString(),
+    cursor: row.cursor,
+  };
+}
+
+function readStringPayloadField(payload: Record<string, unknown>, field: string): string | null {
+  const value = payload[field];
+
+  return typeof value === 'string' ? value : null;
+}
+
+function readStatusFromEventType(eventType: string): string {
+  if (eventType.includes('failed')) {
+    return 'failed';
+  }
+
+  if (eventType.includes('completed')) {
+    return 'completed';
+  }
+
+  if (eventType.includes('running')) {
+    return 'running';
+  }
+
+  return 'recorded';
 }
 
 function toCustomRoleResponse(record: CustomRoleRecord) {
