@@ -44,6 +44,9 @@ import {
   tenantIdSchema,
   tenantProjectScopeSchema,
   tenantScopeSchema,
+  objectRefSchema,
+  storageObjectMetadataRecordSchema,
+  storageObjectMetadataResponseSchema,
   updateCustomRoleRequestSchema,
   processorCapabilitySchema,
   processorHardwareSchema,
@@ -115,6 +118,39 @@ describe('base identifier contracts', () => {
         projectId: 'not-a-uuid',
       }),
     ).toThrow();
+  });
+});
+
+describe('storage object contracts', () => {
+  it('models tenant/project scoped object refs with checksum metadata and rejects inline blobs', () => {
+    const object = {
+      id: '01890f42-98c4-7cc3-aa5e-0c567f1d3d20',
+      tenantId: validTenantId,
+      projectId: validProjectId,
+      kind: 'payload',
+      ref: {
+        provider: 's3',
+        uri: 's3://helix-artifacts/tenants/t1/projects/p1/payloads/job-1.json',
+        bucket: 'helix-artifacts',
+        objectKey: 'tenants/t1/projects/p1/payloads/job-1.json',
+        versionId: null,
+      },
+      contentType: 'application/json',
+      contentLengthBytes: 42,
+      checksumAlgorithm: 'sha256',
+      checksumHex: 'a'.repeat(64),
+      metadata: { source: 'job' },
+      retainedUntil: null,
+      createdAt: '2026-05-18T12:00:00.000Z',
+    };
+
+    expect(objectRefSchema.parse(object.ref)).toEqual(object.ref);
+    expect(storageObjectMetadataRecordSchema.parse(object)).toEqual(object);
+    expect(storageObjectMetadataResponseSchema.parse({ object })).toEqual({ object });
+    expect(() => storageObjectMetadataRecordSchema.parse({ ...object, rawPayload: 'not allowed' })).toThrow();
+    expect(() => storageObjectMetadataRecordSchema.parse({ ...object, payloadBytes: 'not allowed' })).toThrow();
+    expect(() => storageObjectMetadataRecordSchema.parse({ ...object, tenantId: undefined })).toThrow();
+    expect(() => storageObjectMetadataRecordSchema.parse({ ...object, checksumHex: 'not-a-checksum' })).toThrow();
   });
 });
 

@@ -1,5 +1,5 @@
 import type { ColumnType } from 'kysely';
-import type { AttemptState, BillingStatus, JobState, LeaseState, ProcessorHealthStatus, WorkflowRunRecord, WorkflowStepRecord } from '@helix/contracts';
+import type { AttemptState, BillingStatus, ChecksumAlgorithm, JobState, LeaseState, ProcessorHealthStatus, StorageObjectKind, StorageProvider, WorkflowRunRecord, WorkflowStepRecord } from '@helix/contracts';
 
 export type TimestampColumn = ColumnType<Date, Date | string | undefined, Date | string>;
 export type NullableTimestampColumn = ColumnType<
@@ -257,6 +257,21 @@ export type ProcessorHealthStatusColumn = ColumnType<
   ProcessorHealthStatus | null | undefined,
   ProcessorHealthStatus | null
 >;
+export type StorageObjectKindColumn = ColumnType<
+  StorageObjectKind,
+  StorageObjectKind | undefined,
+  StorageObjectKind
+>;
+export type StorageProviderColumn = ColumnType<
+  StorageProvider,
+  StorageProvider | undefined,
+  StorageProvider
+>;
+export type ChecksumAlgorithmColumn = ColumnType<
+  ChecksumAlgorithm,
+  ChecksumAlgorithm | undefined,
+  ChecksumAlgorithm
+>;
 
 export interface WorkflowDefinitionsTable {
   id: string;
@@ -333,6 +348,25 @@ export interface WorkflowCheckpointsTable {
   sequence: number;
   payload_ref: string;
   state_digest: string;
+  metadata_json: JsonColumn;
+  retained_until: NullableTimestampColumn;
+  created_at: TimestampColumn;
+}
+
+export interface StorageObjectMetadataTable {
+  id: string;
+  tenant_id: string;
+  project_id: string;
+  kind: StorageObjectKindColumn;
+  provider: StorageProviderColumn;
+  uri: string;
+  bucket: NullableTextColumn;
+  object_key: string;
+  version_id: NullableTextColumn;
+  content_type: string;
+  content_length_bytes: number;
+  checksum_algorithm: ChecksumAlgorithmColumn;
+  checksum_hex: string;
   metadata_json: JsonColumn;
   retained_until: NullableTimestampColumn;
   created_at: TimestampColumn;
@@ -426,6 +460,7 @@ export interface HelixDatabase {
   workflow_steps: WorkflowStepsTable;
   workflow_step_dependencies: WorkflowStepDependenciesTable;
   workflow_checkpoints: WorkflowCheckpointsTable;
+  storage_object_metadata: StorageObjectMetadataTable;
   jobs: JobsTable;
   job_attempts: JobAttemptsTable;
   job_leases: JobLeasesTable;

@@ -10,4 +10,5 @@ export * from './base/jobs.js';
 export * from './base/processors.js';
 export * from './base/schedules.js';
 export * from './base/scope.js';
+export * from './base/storage.js';
 export * from './base/workflows.js';

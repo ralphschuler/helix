@@ -157,6 +157,36 @@ describe('database migration runner', () => {
     ).resolves.toBe(jobMigration?.sql);
   });
 
+  it('ships storage object metadata schema with scoped object refs and checksum metadata', async () => {
+    const migrations = await loadMigrationFiles(getDefaultMigrationsDirectory());
+    const storageMigration = migrations.find(
+      (migration) => migration.id === '0016_storage_object_metadata_schema',
+    );
+
+    expect(storageMigration).toBeDefined();
+    expect(storageMigration?.sql).toContain('create table if not exists storage_object_metadata');
+    expect(storageMigration?.sql).toMatch(/storage_object_metadata[\s\S]*tenant_id uuid not null[\s\S]*project_id uuid not null/u);
+    expect(storageMigration?.sql).toContain('storage_object_metadata_project_scope_fk');
+    expect(storageMigration?.sql).toContain('storage_object_metadata_scope_id_unique');
+    expect(storageMigration?.sql).toContain("kind text not null");
+    expect(storageMigration?.sql).toContain("provider text not null");
+    expect(storageMigration?.sql).toContain("uri text not null");
+    expect(storageMigration?.sql).toContain("object_key text not null");
+    expect(storageMigration?.sql).toContain("content_type text not null");
+    expect(storageMigration?.sql).toContain("content_length_bytes bigint not null");
+    expect(storageMigration?.sql).toContain("checksum_algorithm text not null");
+    expect(storageMigration?.sql).toContain("checksum_hex text not null");
+    expect(storageMigration?.sql).toContain("metadata_json jsonb not null default '{}'::jsonb");
+    expect(storageMigration?.sql).toContain('storage_object_metadata_metadata_is_object');
+    expect(storageMigration?.sql).toContain('storage_object_metadata_scope_kind_created_idx');
+    expect(storageMigration?.sql).not.toContain('payload_bytes');
+    expect(storageMigration?.sql).not.toMatch(/\b(body|blob_bytes|raw_payload)\b/u);
+
+    await expect(
+      readFile(path.join(getDefaultMigrationsDirectory(), '0016_storage_object_metadata_schema.sql'), 'utf8'),
+    ).resolves.toBe(storageMigration?.sql);
+  });
+
   it('ships waiting signal workflow step state migration', async () => {
     const migrations = await loadMigrationFiles(getDefaultMigrationsDirectory());
     const signalMigration = migrations.find(
