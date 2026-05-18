@@ -49,10 +49,16 @@ describe('customer workspace SSR route', () => {
     expect(response.headers.get('content-type')).toContain('text/html');
     expect(html).toContain('Helix Control Plane');
     expect(html).toContain('Customer workspace ready');
-    expect(html).toContain('Jobs');
-    expect(html).toContain('Workflows');
+    expect(html).toContain(defaultMockAuthContext.tenantId);
+    expect(html).toContain(defaultMockAuthContext.projectId);
+    for (const label of ['Jobs', 'Workflows', 'Processors', 'Schedules', 'Streams', 'API Keys', 'Billing', 'Project Settings']) {
+      expect(html).toContain(label);
+    }
+    expect(html).toContain('Disabled until API key create/revoke flows include scoped permissions, redaction, and audit events.');
     expect(html).toContain('Admin/operator controls remain behind /admin.');
-    expect(html).not.toContain('Replay/DLQ');
+    for (const adminOnlyLabel of ['Tenants', 'Replay/DLQ', 'Quotas', 'Storage', 'Health']) {
+      expect(html).not.toContain(adminOnlyLabel);
+    }
   });
 
   it('keeps non-admin customer users out of the admin interface', async () => {

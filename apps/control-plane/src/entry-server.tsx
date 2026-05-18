@@ -9,14 +9,16 @@ import { serializeDehydratedState } from './admin/dehydration.js';
 import { createAdminRouter, type AdminRouter } from './admin/router.js';
 import { CustomerApp } from './customer/App.js';
 import { createCustomerRouter, type CustomerRouter } from './customer/router.js';
+import type { CustomerWorkspaceIdentity } from './customer/queries.js';
 
 const shellAbortAfterMs = 5_000;
 
 export async function renderCustomerDocumentStream(
   url: string,
+  identity: CustomerWorkspaceIdentity,
 ): Promise<ReadableStream<Uint8Array>> {
   const queryClient = createAdminQueryClient();
-  const router = createCustomerRouter({ queryClient, url });
+  const router = createCustomerRouter({ identity, queryClient, url });
 
   await router.load();
 
