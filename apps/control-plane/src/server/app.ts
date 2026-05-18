@@ -1572,8 +1572,13 @@ function requireBrowserPermission(
 }
 
 async function renderCustomerRoute(context: Context<AppEnvironment>): Promise<Response> {
+  const browserAuth = context.get('browserAuth');
   const stream = await renderCustomerDocumentStream(
     new URL(context.req.url).pathname,
+    {
+      tenantId: browserAuth.tenantId,
+      projectId: browserAuth.projectId,
+    },
   );
 
   return new Response(stream, {

@@ -6,6 +6,7 @@ import { AdminApp } from './admin/App.js';
 import { createAdminRouter } from './admin/router.js';
 import { CustomerApp } from './customer/App.js';
 import { createCustomerRouter } from './customer/router.js';
+import type { CustomerWorkspaceOverview } from './customer/queries.js';
 
 declare global {
   interface Window {
@@ -43,6 +44,7 @@ export async function hydrateCustomerShell(): Promise<Root> {
   const rootElement = getRootElement('customer');
   const queryClient = createBrowserQueryClient();
   const router = createCustomerRouter({
+    identity: getHydratedCustomerIdentity(),
     queryClient,
     url: window.location.pathname,
   });
@@ -57,6 +59,21 @@ export async function hydrateCustomerShell(): Promise<Root> {
       router={router}
     />,
   );
+}
+
+function getHydratedCustomerIdentity(): { readonly tenantId: string; readonly projectId: string } {
+  const overview = window.__HELIX_DEHYDRATED_STATE__?.queries
+    .map((query) => query.state.data)
+    .find(isCustomerWorkspaceOverview);
+
+  return {
+    tenantId: overview?.tenantId ?? 'browser-session-tenant',
+    projectId: overview?.projectId ?? 'browser-session-project',
+  };
+}
+
+function isCustomerWorkspaceOverview(value: unknown): value is CustomerWorkspaceOverview {
+  return value !== null && typeof value === 'object' && 'tenantId' in value && 'projectId' in value;
 }
 
 function createBrowserQueryClient(): QueryClient {
