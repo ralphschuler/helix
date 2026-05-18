@@ -40,6 +40,10 @@ import {
   type BrowserAuthContext,
   type BrowserAuthProvider,
 } from '../features/auth/browser-auth.js';
+import {
+  buildAdminControlPaneOverview,
+  buildCustomerControlPaneOverview,
+} from '../features/control-pane/overview.js';
 import { AuthorizationError, assertProjectPermission } from '../features/iam/authorization.js';
 import {
   CustomRoleNotFoundError,
@@ -139,6 +143,7 @@ export interface CreateAppOptions {
 
 const unsafeMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const adminReadPermission = 'admin:read';
+const projectReadPermission = 'project:read';
 
 export function createApp(options: CreateAppOptions = {}): Hono<AppEnvironment> {
   const app = new Hono<AppEnvironment>();
@@ -1397,13 +1402,24 @@ export function createApp(options: CreateAppOptions = {}): Hono<AppEnvironment> 
     }
   });
 
+  app.get(
+    '/browser/api/v1/control-pane/overview',
+    browserSecurity,
+    requireBrowserPermission(projectReadPermission, 'missing_project_read_permission'),
+    (context) => context.json(buildCustomerControlPaneOverview(context.get('browserAuth'))),
+  );
+
   app.use('/admin', browserSecurity);
   app.use('/admin/*', browserSecurity);
-  app.use('/admin', requireBrowserPermission(adminReadPermission));
-  app.use('/admin/*', requireBrowserPermission(adminReadPermission));
+  app.use('/admin', requireBrowserPermission(adminReadPermission, 'missing_admin_read_permission'));
+  app.use('/admin/*', requireBrowserPermission(adminReadPermission, 'missing_admin_read_permission'));
 
   app.get('/admin/api/v1/session', (context) =>
     context.json(toSessionResponse(context.get('browserAuth'))),
+  );
+
+  app.get('/admin/api/v1/control-pane/overview', (context) =>
+    context.json(buildAdminControlPaneOverview(context.get('browserAuth'))),
   );
 
   app.get('/admin/api/v1/iam/custom-roles', async (context) => {
@@ -1542,12 +1558,13 @@ function createApiAuthMiddleware(
 
 function requireBrowserPermission(
   permission: string,
+  error: string,
 ): MiddlewareHandler<AppEnvironment> {
   return async (context, next) => {
     const browserAuth = context.get('browserAuth');
 
     if (!browserAuth.permissions.includes(permission)) {
-      return context.json({ error: 'missing_admin_read_permission' }, 403);
+      return context.json({ error }, 403);
     }
 
     await next();
