@@ -269,7 +269,7 @@ __metadata:
     eslint: "npm:^10.3.0"
     hono: "npm:^4.12.18"
     jsdom: "npm:^29.1.1"
-    kysely: "npm:^0.29.0"
+    kysely: "npm:^0.29.2"
     pg: "npm:^8.20.0"
     react: "npm:^19.2.6"
     react-dom: "npm:^19.2.6"
@@ -1654,10 +1654,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"kysely@npm:^0.29.0":
-  version: 0.29.0
-  resolution: "kysely@npm:0.29.0"
-  checksum: 10c0/26765fbe6c80d75e7a2a2701b0f9a2a6e753a6258258a5c5bd3bccc395b9158688df271d9253d71a90c58032e9c31fc717124b5b96729a9c226af119d29cc1a5
+"kysely@npm:^0.29.2":
+  version: 0.29.2
+  resolution: "kysely@npm:0.29.2"
+  checksum: 10c0/ed2c4b438fc685def6ce15f1cc8a35192903fa0dd74ee84d959cbd61b3bc8c13e24618aeaf0495298f99f84024181e91d4506b74bec38b7ec325a733dff01dad
   languageName: node
   linkType: hard
 
