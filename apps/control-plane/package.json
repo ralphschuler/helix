@@ -15,7 +15,7 @@
   "dependencies": {
     "@helix/contracts": "workspace:*",
     "@hono/node-server": "^2.0.2",
-    "@tanstack/react-query": "^5.100.10",
+    "@tanstack/react-query": "^5.100.11",
     "@tanstack/react-router": "^1.169.2",
     "hono": "^4.12.18",
     "kysely": "^0.29.0",
