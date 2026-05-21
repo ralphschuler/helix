@@ -70,7 +70,9 @@ export const adminDisabledControls: readonly AdminDisabledControl[] = listContro
   }));
 
 export function findAdminSectionById(id: string): AdminSection | undefined {
-  return adminSections.find((section) => section.id === id);
+  return adminSections.find(
+    (section) => section.id === id || section.path === `/admin/${id}`,
+  );
 }
 
 export const adminOpsDashboardQueryOptions = queryOptions({

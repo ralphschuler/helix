@@ -168,6 +168,25 @@ describe('admin SSR route', () => {
     },
   );
 
+  it('renders read-only job and DLQ view copy on the admin jobs routes', async () => {
+    const jobsResponse = await createApp().request('/admin/jobs', {
+      headers: { [mockBrowserSessionHeader]: 'dev-session' },
+    });
+    const dlqResponse = await createApp().request('/admin/replay-dlq', {
+      headers: { [mockBrowserSessionHeader]: 'dev-session' },
+    });
+    const jobsHtml = await jobsResponse.text();
+    const dlqHtml = await dlqResponse.text();
+
+    expect(jobsResponse.status).toBe(200);
+    expect(jobsHtml).toContain('Read-only job views');
+    expect(jobsHtml).toContain('Attempts and lease history load from /admin/api/v1/job-views.');
+    expect(jobsHtml).toContain('Raw payloads and logs stay hidden.');
+    expect(dlqResponse.status).toBe(200);
+    expect(dlqHtml).toContain('Read-only DLQ entries');
+    expect(dlqHtml).toContain('DLQ mutation and redrive controls remain disabled.');
+  });
+
   it('renders custom role editor controls on the Users/RBAC admin route', async () => {
     const response = await createApp().request('/admin/users-rbac', {
       headers: {
