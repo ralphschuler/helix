@@ -23,6 +23,9 @@ import {
   updateWorkflowDraftRequestSchema,
   uuidV7Schema,
   type AuthContext,
+  type JobAttemptRecord,
+  type JobLeaseRecord,
+  type JobRecord,
   type Permission,
 } from '@helix/contracts';
 
@@ -1452,6 +1455,45 @@ export function createApp(options: CreateAppOptions = {}): Hono<AppEnvironment> 
     });
   });
 
+  app.get('/admin/api/v1/job-views', async (context) => {
+    if (jobService === undefined) {
+      return context.json({ error: 'job_service_not_configured' }, 503);
+    }
+
+    try {
+      const browserAuth = context.get('browserAuth');
+      const scope = {
+        tenantId: browserAuth.tenantId,
+        projectId: browserAuth.projectId,
+      };
+      const authContext = toAuthContext(browserAuth);
+      const jobs = await jobService.listJobs(authContext, scope);
+      const histories = await Promise.all(
+        jobs.map((job) =>
+          jobService.getJobHistory(authContext, { ...scope, jobId: job.id }),
+        ),
+      );
+      const details = histories
+        .filter((history): history is NonNullable<typeof history> => history !== null)
+        .map(toAdminJobDetail);
+      const summaries = jobs.map((job) => toAdminJobSummary(job, details));
+
+      return context.json({
+        audience: 'admin',
+        tenantId: browserAuth.tenantId,
+        projectId: browserAuth.projectId,
+        mode: 'read_only',
+        jobs: summaries,
+        dlq: summaries.filter((job) => job.state === 'dead_lettered'),
+        details,
+        mutations: [],
+        rawDataPolicy: 'Raw payloads and logs are hidden by default.',
+      });
+    } catch (error) {
+      return handleJobApiError(context, error);
+    }
+  });
+
   app.get('/admin/api/v1/iam/custom-roles', async (context) => {
     try {
       const customRoles = await customRoleService.listCustomRoles(
@@ -1765,6 +1807,76 @@ function toAuthContext(browserAuth: BrowserAuthContext): AuthContext {
     projectId: browserAuth.projectId,
     principal: browserAuth.principal,
     permissions: [...browserAuth.permissions] as Permission[],
+  };
+}
+
+interface AdminJobDetail {
+  readonly jobId: string;
+  readonly attempts: readonly ReturnType<typeof toAdminAttemptSummary>[];
+  readonly leases: readonly ReturnType<typeof toAdminLeaseSummary>[];
+}
+
+function toAdminJobSummary(job: JobRecord, details: readonly AdminJobDetail[]) {
+  const detail = details.find((candidate) => candidate.jobId === job.id);
+  const latestFailure = detail?.attempts
+    .slice()
+    .reverse()
+    .find((attempt) => attempt.state === 'failed') ?? null;
+
+  return {
+    id: job.id,
+    state: job.state,
+    priority: job.priority,
+    maxAttempts: job.maxAttempts,
+    attemptCount: job.attemptCount,
+    readyAt: job.readyAt,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    finishedAt: job.finishedAt,
+    latestFailureCode: latestFailure?.failureCode ?? null,
+    latestFailureMessage: null,
+  };
+}
+
+function toAdminJobDetail(history: {
+  readonly job: JobRecord;
+  readonly attempts: readonly JobAttemptRecord[];
+  readonly leases: readonly JobLeaseRecord[];
+}): AdminJobDetail {
+  return {
+    jobId: history.job.id,
+    attempts: history.attempts.map(toAdminAttemptSummary),
+    leases: history.leases.map(toAdminLeaseSummary),
+  };
+}
+
+function toAdminAttemptSummary(attempt: JobAttemptRecord) {
+  return {
+    id: attempt.id,
+    jobId: attempt.jobId,
+    attemptNumber: attempt.attemptNumber,
+    state: attempt.state,
+    agentId: attempt.agentId,
+    startedAt: attempt.startedAt,
+    finishedAt: attempt.finishedAt,
+    failureCode: attempt.failureCode,
+    failureMessage: null,
+  };
+}
+
+function toAdminLeaseSummary(lease: JobLeaseRecord) {
+  return {
+    id: lease.id,
+    jobId: lease.jobId,
+    attemptId: lease.attemptId,
+    agentId: lease.agentId,
+    state: lease.state,
+    acquiredAt: lease.acquiredAt,
+    expiresAt: lease.expiresAt,
+    lastHeartbeatAt: lease.lastHeartbeatAt,
+    releasedAt: lease.releasedAt,
+    expiredAt: lease.expiredAt,
+    canceledAt: lease.canceledAt,
   };
 }
 

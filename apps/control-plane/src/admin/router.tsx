@@ -129,7 +129,9 @@ function AdminShell({
         <p>{activeSection.summary}</p>
         <p>{overview.rawDataPolicy}</p>
       </section>
-      {activeSection.id === 'jobs' || activeSection.id === 'workflows' || activeSection.id === 'health' ? (
+      {activeSection.id === 'admin-jobs' ? <AdminJobViews /> : null}
+      {activeSection.id === 'replay-dlq' ? <AdminDlqViews /> : null}
+      {activeSection.id === 'jobs' || activeSection.id === 'admin-workflows' || activeSection.id === 'health' ? (
         <AdminOpsDashboard />
       ) : null}
       {activeSection.id === 'users-rbac' ? <CustomRoleEditor /> : null}
@@ -160,6 +162,26 @@ function AdminShell({
         </ul>
       </section>
     </main>
+  );
+}
+
+function AdminJobViews(): React.ReactElement {
+  return (
+    <section aria-label="Read-only job views">
+      <h2>Read-only job views</h2>
+      <p>Attempts and lease history load from /admin/api/v1/job-views.</p>
+      <p>Raw payloads and logs stay hidden.</p>
+    </section>
+  );
+}
+
+function AdminDlqViews(): React.ReactElement {
+  return (
+    <section aria-label="Read-only DLQ entries">
+      <h2>Read-only DLQ entries</h2>
+      <p>DLQ entries load from /admin/api/v1/job-views in read-only mode.</p>
+      <p>DLQ mutation and redrive controls remain disabled.</p>
+    </section>
   );
 }
 
