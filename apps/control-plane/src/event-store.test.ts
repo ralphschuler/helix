@@ -26,7 +26,10 @@ function event(sequence: number, occurredAt = `2026-05-15T13:00:0${sequence}.000
 
 describe('runtime event store projection', () => {
   it('projects durable runtime events into tenant/project scoped rows with opaque cursors', async () => {
-    const projection = new InMemoryRuntimeEventStoreProjection({ retainForDays: 30 });
+    const projection = new InMemoryRuntimeEventStoreProjection({
+      now: () => new Date('2026-05-16T13:00:00.000Z'),
+      retainForDays: 30,
+    });
 
     await projection.project(event(1));
     await projection.project(event(2));

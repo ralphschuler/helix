@@ -13,9 +13,21 @@ import type { CustomerWorkspaceIdentity } from './customer/queries.js';
 
 const shellAbortAfterMs = 5_000;
 
+export interface BrowserAssets {
+  readonly moduleScriptUrl: string;
+  readonly stylesheetUrls: readonly string[];
+}
+
+const developmentBrowserAssets: BrowserAssets = {
+  moduleScriptUrl: '/src/entry-client.tsx',
+  stylesheetUrls: [],
+};
+
 export async function renderCustomerDocumentStream(
   url: string,
   identity: CustomerWorkspaceIdentity,
+  browserAssets: BrowserAssets = developmentBrowserAssets,
+  scriptNonce?: string,
 ): Promise<ReadableStream<Uint8Array>> {
   const queryClient = createAdminQueryClient();
   const router = createCustomerRouter({ identity, queryClient, url });
@@ -30,12 +42,17 @@ export async function renderCustomerDocumentStream(
       queryClient={queryClient}
       router={router}
       serializedDehydratedState={serializeDehydratedState(dehydratedState)}
+      browserAssets={browserAssets}
+      scriptNonce={scriptNonce}
     />,
+    scriptNonce,
   );
 }
 
 export async function renderAdminDocumentStream(
   url: string,
+  browserAssets: BrowserAssets = developmentBrowserAssets,
+  scriptNonce?: string,
 ): Promise<ReadableStream<Uint8Array>> {
   const queryClient = createAdminQueryClient();
   const router = createAdminRouter({ queryClient, url });
@@ -50,7 +67,10 @@ export async function renderAdminDocumentStream(
       queryClient={queryClient}
       router={router}
       serializedDehydratedState={serializeDehydratedState(dehydratedState)}
+      browserAssets={browserAssets}
+      scriptNonce={scriptNonce}
     />,
+    scriptNonce,
   );
 }
 
@@ -66,14 +86,18 @@ export function createAdminQueryClient(): QueryClient {
 }
 
 function CustomerDocument({
+  browserAssets,
   dehydratedState,
   queryClient,
   router,
+  scriptNonce,
   serializedDehydratedState,
 }: {
+  readonly browserAssets: BrowserAssets;
   readonly dehydratedState: DehydratedState;
   readonly queryClient: QueryClient;
   readonly router: CustomerRouter;
+  readonly scriptNonce?: string | undefined;
   readonly serializedDehydratedState: string;
 }): React.ReactElement {
   return (
@@ -82,6 +106,9 @@ function CustomerDocument({
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <title>Helix Control Plane</title>
+        {browserAssets.stylesheetUrls.map((stylesheetUrl) => (
+          <link key={stylesheetUrl} rel="stylesheet" href={stylesheetUrl} />
+        ))}
       </head>
       <body>
         <div id="root">
@@ -92,25 +119,30 @@ function CustomerDocument({
           />
         </div>
         <script
+          nonce={scriptNonce}
           dangerouslySetInnerHTML={{
             __html: `window.__HELIX_DEHYDRATED_STATE__=${serializedDehydratedState};`,
           }}
         />
-        <script type="module" src="/src/entry-client.tsx" />
+        <script nonce={scriptNonce} type="module" src={browserAssets.moduleScriptUrl} />
       </body>
     </html>
   );
 }
 
 function AdminDocument({
+  browserAssets,
   dehydratedState,
   queryClient,
   router,
+  scriptNonce,
   serializedDehydratedState,
 }: {
+  readonly browserAssets: BrowserAssets;
   readonly dehydratedState: DehydratedState;
   readonly queryClient: QueryClient;
   readonly router: AdminRouter;
+  readonly scriptNonce?: string | undefined;
   readonly serializedDehydratedState: string;
 }): React.ReactElement {
   return (
@@ -119,6 +151,9 @@ function AdminDocument({
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <title>Helix Admin</title>
+        {browserAssets.stylesheetUrls.map((stylesheetUrl) => (
+          <link key={stylesheetUrl} rel="stylesheet" href={stylesheetUrl} />
+        ))}
       </head>
       <body>
         <div id="root">
@@ -129,11 +164,12 @@ function AdminDocument({
           />
         </div>
         <script
+          nonce={scriptNonce}
           dangerouslySetInnerHTML={{
             __html: `window.__HELIX_DEHYDRATED_STATE__=${serializedDehydratedState};`,
           }}
         />
-        <script type="module" src="/src/entry-client.tsx" />
+        <script nonce={scriptNonce} type="module" src={browserAssets.moduleScriptUrl} />
       </body>
     </html>
   );
@@ -141,6 +177,7 @@ function AdminDocument({
 
 function renderReactDocumentToWebStream(
   element: React.ReactElement,
+  nonce?: string,
 ): Promise<ReadableStream<Uint8Array>> {
   return new Promise((resolve, reject) => {
     const stream = new PassThrough();
@@ -148,6 +185,7 @@ function renderReactDocumentToWebStream(
     let shellReady = false;
 
     const { abort, pipe } = renderToPipeableStream(element, {
+      ...(nonce === undefined ? {} : { nonce }),
       onShellReady() {
         shellReady = true;
         if (timeoutRef.current !== undefined) {

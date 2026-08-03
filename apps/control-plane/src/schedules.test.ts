@@ -62,7 +62,7 @@ const jsonHeaders = {
 
 describe('schedule API', () => {
   it('creates, reads, lists, updates, and deletes tenant/project scoped schedules', async () => {
-    const { app } = createSchedulesApp();
+    const { app, repository } = createSchedulesApp();
 
     const createdResponse = await app.request('/api/v1/schedules', {
       method: 'POST',
@@ -95,6 +95,15 @@ describe('schedule API', () => {
       method: 'DELETE',
       headers: jsonHeaders,
     });
+    const deletedGetResponse = await app.request(`/api/v1/schedules/${created.schedule.id}`, {
+      headers: jsonHeaders,
+    });
+    const deletedListResponse = await app.request('/api/v1/schedules', { headers: jsonHeaders });
+    const deletedUpdateResponse = await app.request(`/api/v1/schedules/${created.schedule.id}`, {
+      method: 'PATCH',
+      headers: jsonHeaders,
+      body: JSON.stringify({ state: 'enabled' }),
+    });
 
     expect(createdResponse.status).toBe(201);
     expect(getResponse.status).toBe(200);
@@ -107,6 +116,10 @@ describe('schedule API', () => {
     expect(scheduleListResponseSchema.parse(await listedResponse.json()).schedules).toHaveLength(1);
     expect(scheduleResponseSchema.parse(await updatedResponse.json()).schedule.state).toBe('disabled');
     expect(deletedResponse.status).toBe(204);
+    expect(deletedGetResponse.status).toBe(404);
+    expect(scheduleListResponseSchema.parse(await deletedListResponse.json()).schedules).toEqual([]);
+    expect(deletedUpdateResponse.status).toBe(404);
+    expect(repository.schedules).toHaveLength(1);
   });
 
   it('audits security-sensitive schedule mutations with retention metadata', async () => {

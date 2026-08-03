@@ -39,6 +39,24 @@ function readAction(id: string, label: string, audience: ControlPaneAudience, pe
   return { id, label, audience, requiredPermissions: permissions, risk: 'safe', readiness: 'ready', enabled: true };
 }
 
+function mutationAction(
+  id: string,
+  label: string,
+  audience: ControlPaneAudience,
+  permissions: readonly string[],
+  risk: Exclude<ControlPaneRisk, 'safe'>,
+): ControlPaneAction {
+  return {
+    id,
+    label,
+    audience,
+    requiredPermissions: permissions,
+    risk,
+    readiness: 'ready',
+    enabled: true,
+  };
+}
+
 function blockedAction(
   id: string,
   label: string,
@@ -127,6 +145,21 @@ export const controlPaneSections: readonly ControlPaneSection[] = [
     enabled: true,
     actions: [
       readAction('view-processors', 'View processors', 'both', projectRead),
+      readAction('view-processor-agents', 'View processor agents', 'customer', ['agents:read']),
+      mutationAction(
+        'register-processor-agent',
+        'Register processor agent',
+        'customer',
+        ['agents:register'],
+        'moderate',
+      ),
+      mutationAction(
+        'revoke-processor-agent',
+        'Revoke processor agent',
+        'customer',
+        ['agents:revoke'],
+        'dangerous',
+      ),
       blockedAction(
         'steer-processor',
         'Steer processor assignment',
@@ -169,15 +202,30 @@ export const controlPaneSections: readonly ControlPaneSection[] = [
     label: 'API Keys',
     path: '/api-keys',
     audience: 'customer',
-    summary: 'Project API key management is planned behind permissioned controls.',
+    summary: 'Create, inspect, and revoke scoped project API keys.',
     featureDomain: 'iam',
-    requiredPermissions: projectRead,
-    readiness: 'planned',
+    requiredPermissions: ['project_api_keys:read'],
+    readiness: 'ready',
     risk: 'moderate',
     rawDataPolicy: 'redacted',
-    enabled: false,
-    blockerReason: 'Disabled until API key create/revoke flows include scoped permissions, redaction, and audit events.',
-    actions: [blockedAction('create-api-key', 'Create API key', 'customer', projectWrite, 'Disabled until token secret storage and audit flows are complete.')],
+    enabled: true,
+    actions: [
+      readAction('view-api-keys', 'View API keys', 'customer', ['project_api_keys:read']),
+      mutationAction(
+        'create-api-key',
+        'Create API key',
+        'customer',
+        ['project_api_keys:create'],
+        'moderate',
+      ),
+      mutationAction(
+        'revoke-api-key',
+        'Revoke API key',
+        'customer',
+        ['project_api_keys:revoke'],
+        'dangerous',
+      ),
+    ],
   },
   {
     id: 'billing',

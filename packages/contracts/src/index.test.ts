@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import {
   agentRegistrationCredentialRecordSchema,
   agentTokenRecordSchema,
+  exchangeAgentRegistrationCredentialRequestSchema,
+  issuedAgentTokenSchema,
   authContextSchema,
   billingStatusSchema,
   catalogPermissionSchema,
@@ -761,7 +763,7 @@ describe('base API boundary contracts', () => {
       projectId: validProjectId,
       principal: {
         type: 'user',
-        id: 'stytch-member-1',
+        id: 'local-user-1',
       },
       permissions: ['jobs:create', 'workflows:start'],
     };
@@ -840,7 +842,7 @@ describe('IAM contracts', () => {
       projectId: validProjectId,
       name: 'CI producer',
       keyPrefix: 'hpx_ci_12345678',
-      secretHashSha256: 'a'.repeat(64),
+      secretHashSha256: `hmac-sha256:${'a'.repeat(64)}`,
       permissions: ['jobs:create'],
       createdAt: '2026-05-12T16:01:00.000Z',
       revokedAt: null,
@@ -884,6 +886,22 @@ describe('IAM contracts', () => {
     expect(() =>
       agentTokenRecordSchema.parse({ ...agentTokenRecord, expiresAt: 'not-a-date' }),
     ).toThrow();
+    expect(
+      exchangeAgentRegistrationCredentialRequestSchema.parse({
+        registrationCredential: 'hag_prefix.registration-secret',
+      }),
+    ).toEqual({ registrationCredential: 'hag_prefix.registration-secret' });
+    expect(
+      issuedAgentTokenSchema.parse({
+        tokenId: agentTokenRecord.id,
+        token: 'hat_prefix.short-lived-secret',
+        expiresAt: agentTokenRecord.expiresAt,
+      }),
+    ).toEqual({
+      tokenId: agentTokenRecord.id,
+      token: 'hat_prefix.short-lived-secret',
+      expiresAt: agentTokenRecord.expiresAt,
+    });
   });
 });
 

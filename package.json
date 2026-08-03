@@ -10,13 +10,20 @@
     "services/*"
   ],
   "scripts": {
+    "build": "yarn workspace @helix/control-plane build",
+    "start": "node --env-file-if-exists=.env apps/control-plane/dist/server/node.js",
     "check": "yarn workspaces foreach -A run check",
     "test": "yarn workspaces foreach -A run test",
     "lint": "yarn workspaces foreach -A run lint",
-    "db:migrate": "node apps/control-plane/src/db/migrate-cli.ts",
+    "db:migrate": "node --env-file-if-exists=.env apps/control-plane/src/db/migrate-cli.ts",
+    "db:migrate:production": "node --env-file-if-exists=.env apps/control-plane/dist/server/migrate-cli.js",
+    "auth:bootstrap": "node --env-file-if-exists=.env apps/control-plane/src/features/auth/bootstrap-cli.ts",
+    "auth:bootstrap:production": "node --env-file-if-exists=.env apps/control-plane/dist/server/bootstrap-cli.js",
+    "auth:reset-password": "node --env-file-if-exists=.env apps/control-plane/src/features/auth/reset-password-cli.ts",
+    "auth:reset-password:production": "node --env-file-if-exists=.env apps/control-plane/dist/server/reset-password-cli.js",
     "docs:check": "node scripts/check-docs.mjs",
     "tooling:check": "node scripts/check-validation-tooling.mjs",
-    "infra:smoke": "node scripts/infra-smoke.mjs",
+    "infra:smoke": "node --env-file-if-exists=.env scripts/infra-smoke.mjs",
     "validate": "yarn run docs:check && yarn run tooling:check && yarn run check && yarn run test && yarn run lint"
   },
   "engines": {

@@ -26,12 +26,12 @@ The control-plane app needs an authenticated admin experience with predictable r
 ## Consequences
 
 - SSR route loaders become an explicit public-ish integration boundary for admin features.
-- Hydration behavior needs tests once the app scaffold exists.
+- Hydration behavior is covered by the control-plane SSR and browser-route tests.
 - Feature folders should keep API/server/db/ui/test boundaries clear.
 
 ## Validation
 
-- Future SSR smoke tests cover route matching, loader prefetch, React Query dehydrate/rehydrate, protected admin route handling, and hydration mismatch prevention.
+- SSR smoke tests cover route matching, loader prefetch, React Query dehydrate/rehydrate, protected customer/admin route handling, and hydration mismatch prevention.
 - Code review rejects durable server truth stored in local UI state.
 - Contract tests verify browser APIs return data through versioned schemas.
 

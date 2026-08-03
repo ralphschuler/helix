@@ -1,5 +1,7 @@
+import type { Kysely, Selectable } from 'kysely';
 import { permissionCatalog, type AuthContext, type CatalogPermission, type Permission, type TenantScope } from '@helix/contracts';
 
+import type { HelixDatabase } from '../../db/schema.js';
 import { assertTenantPermission } from './authorization.js';
 import type { SecurityAuditSink } from './security-audit.js';
 import { randomUuidV7LikeId } from './token-secrets.js';
@@ -265,6 +267,105 @@ export class InMemoryCustomRoleRepository implements CustomRoleRepository {
   async updateCustomRole(record: CustomRoleRecord): Promise<void> {
     this.records.set(record.id, record);
   }
+}
+
+export class KyselyCustomRoleRepository implements CustomRoleRepository {
+  constructor(private readonly db: Kysely<HelixDatabase>) {}
+
+  async insertCustomRole(record: CustomRoleRecord): Promise<void> {
+    await this.db
+      .insertInto('custom_roles')
+      .values({
+        id: record.id,
+        tenant_id: record.tenantId,
+        slug: record.slug,
+        name: record.name,
+        permissions_json: JSON.stringify(record.permissions),
+        disabled_at: record.disabledAt,
+        created_at: record.createdAt,
+        updated_at: record.updatedAt,
+      })
+      .execute();
+  }
+
+  async findCustomRoleById(id: string): Promise<CustomRoleRecord | null> {
+    const row = await this.db
+      .selectFrom('custom_roles')
+      .selectAll()
+      .where('id', '=', id)
+      .executeTakeFirst();
+
+    return row === undefined ? null : toCustomRoleRecord(row);
+  }
+
+  async findCustomRoleBySlug(input: TenantScope & {
+    readonly slug: string;
+  }): Promise<CustomRoleRecord | null> {
+    const row = await this.db
+      .selectFrom('custom_roles')
+      .selectAll()
+      .where('tenant_id', '=', input.tenantId)
+      .where('slug', '=', input.slug)
+      .executeTakeFirst();
+
+    return row === undefined ? null : toCustomRoleRecord(row);
+  }
+
+  async listCustomRoles(input: TenantScope): Promise<CustomRoleRecord[]> {
+    const rows = await this.db
+      .selectFrom('custom_roles')
+      .selectAll()
+      .where('tenant_id', '=', input.tenantId)
+      .orderBy('slug', 'asc')
+      .execute();
+
+    return rows.map(toCustomRoleRecord);
+  }
+
+  async updateCustomRole(record: CustomRoleRecord): Promise<void> {
+    await this.db
+      .updateTable('custom_roles')
+      .set({
+        name: record.name,
+        permissions_json: JSON.stringify(record.permissions),
+        disabled_at: record.disabledAt,
+        updated_at: record.updatedAt,
+      })
+      .where('tenant_id', '=', record.tenantId)
+      .where('id', '=', record.id)
+      .execute();
+  }
+}
+
+function toCustomRoleRecord(row: Selectable<HelixDatabase['custom_roles']>): CustomRoleRecord {
+  const permissions = row.permissions_json.map((permission) => {
+    if (!catalogPermissions.has(permission)) {
+      throw new Error(`Persisted custom role contains an unknown permission: ${permission}`);
+    }
+
+    return permission as CatalogPermission;
+  });
+
+  return {
+    id: row.id,
+    tenantId: row.tenant_id,
+    slug: row.slug,
+    name: row.name,
+    permissions,
+    disabledAt: toDate(row.disabled_at),
+    createdAt: toDate(row.created_at),
+    updatedAt: toDate(row.updated_at),
+  };
+}
+
+function toDate(value: Date | string): Date;
+function toDate(value: Date | string | null): Date | null;
+function toDate(value: Date | string | null): Date | null {
+  if (value === null) {
+    return null;
+  }
+
+  return value instanceof Date ? new Date(value) : new Date(value);
 }
 
 function normalizeNonBlank(value: string, field: string): string {

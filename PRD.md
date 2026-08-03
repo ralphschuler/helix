@@ -70,7 +70,7 @@ A shared Control Plane registry describes all sections and actions with audience
 - Product route topology: `/` is the authenticated customer B2B tenant/project workspace. `/admin` is the privileged admin/operator interface. Both live in `apps/control-plane`; do not create a separate active `apps/ops-console`.
 - Route compatibility: keep `/admin` working. Do not remove or route-break the existing admin shell. The existing protected `/admin` SSR route remains the foundation for privileged admin/operator work.
 - Customer root is not a public marketing page and not an onboarding-only page for this PRD. It is an authenticated customer workspace using the same browser-auth foundation as the existing protected browser experience.
-- Browser auth: continue to validate browser sessions server-side before protected SSR/API access. Stytch B2B remains the browser identity provider, with deterministic mock browser auth in tests.
+- Browser auth: validate Helix-owned local sessions server-side before protected SSR/API access. Self-hosted installations bootstrap a local administrator and may add admin-managed users; public signup is disabled. Tests use deterministic local auth repositories.
 - Authorization split: customer workspace access is based on tenant/project resource permissions. Admin/operator access requires `admin:read` plus feature-specific elevated permissions for each enabled action.
 - Machine API stability: keep public machine APIs under `/api/v1` unchanged. SDKs, agent tokens, project API keys, processor registration/claim/heartbeat/complete/fail, and SSE streams remain independent from browser UI routing.
 - Browser API split: keep admin browser APIs under `/admin/api/v1`. Add or reserve a separate versioned customer browser API namespace for the root workspace, such as `/app/api/v1` or another explicit browser-only prefix. Do not overload `/api/v1` browser routes with session auth.
@@ -94,7 +94,7 @@ A shared Control Plane registry describes all sections and actions with audience
 - Streams: the UI should expose customer-scoped workflow/job stream observability and explain cursor resume and retention-expired behavior. Live consoles may remain gated unless browser-safe SSE clients and retention/error handling are implemented.
 - Admin streams/health: admin should see platform stream health/status and operational blockers. Do not show raw cross-tenant event payloads by default.
 - Documentation: update control-plane docs to describe `/` as customer workspace and `/admin` as admin/operator interface, including focused validation commands and safety posture.
-- ADR alignment: preserve accepted ADR decisions: no separate active ops console, React SSR route data loading, Stytch B2B browser auth with Helix-owned authorization, deny-by-default browser security, and disabled dangerous admin controls until audited.
+- ADR alignment: preserve accepted ADR decisions: no separate active ops console, React SSR route data loading, local Postgres-backed browser auth with Helix-owned authorization, deny-by-default browser security, and disabled dangerous admin controls until audited.
 - Deep module opportunities:
   - Control Plane registry: centralizes sections/actions/capabilities/blockers.
   - Capability/action gating engine: computes enabled/disabled states from registry, permissions, backend readiness, and risk policy.
@@ -311,7 +311,7 @@ Rollback/stop point:
 
 ## Further Notes
 
-- Existing accepted ADRs already support this direction: `/admin` remains the admin/operator surface, React SSR/TanStack Router/Query remain the route-data architecture, browser auth uses Stytch B2B with Helix-owned authorization, and dangerous controls stay disabled until audited.
+- Existing accepted ADRs support this direction: `/admin` remains the admin/operator surface, React SSR/TanStack Router/Query remain the route-data architecture, browser auth uses Helix-owned local users and sessions, and dangerous controls stay disabled until audited.
 - The user explicitly wants the customer B2B page at the root and the admin interface behind `/admin`.
 - The implementation should avoid a big uncontrolled UI rewrite. Even though this PRD describes the full product shape, each phase should remain independently testable and reversible.
 - The likely first implementation issue should focus on the route topology split, shared registry foundation, and minimal customer root shell before enabling more controls.

@@ -1,5 +1,8 @@
+import { randomBytes } from 'node:crypto';
+
 import { Hono } from 'hono';
 import type { Context, MiddlewareHandler } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import {
   claimJobRequestSchema,
   completeJobAttemptRequestSchema,
@@ -8,6 +11,7 @@ import {
   completeWorkflowApprovalRequestSchema,
   createScheduleRequestSchema,
   deliverWorkflowSignalRequestSchema,
+  exchangeAgentRegistrationCredentialRequestSchema,
   failJobAttemptRequestSchema,
   heartbeatLeaseRequestSchema,
   idempotencyKeySchema,
@@ -23,28 +27,57 @@ import {
   updateWorkflowDraftRequestSchema,
   uuidV7Schema,
   type AuthContext,
+  type JobAttemptRecord,
+  type JobLeaseRecord,
+  type JobRecord,
   type Permission,
 } from '@helix/contracts';
 
-import { renderAdminDocumentStream, renderCustomerDocumentStream } from '../entry-server.js';
+import {
+  renderAdminDocumentStream,
+  renderCustomerDocumentStream,
+  type BrowserAssets,
+} from '../entry-server.js';
 import { UnmappedStripeCustomerError } from '../features/billing/billing-service.js';
 import {
   StripeWebhookPayloadError,
   StripeWebhookSignatureError,
 } from '../features/billing/stripe-adapter.js';
 import type { BillingWebhookHandler } from '../features/billing/stripe-webhook.js';
+import {
+  AgentValidationError,
+  type AgentAuthService,
+  type AgentRecord,
+} from '../features/agents/agent-auth.js';
 import { RuntimeEventCursorExpiredError, type RuntimeEventStoreProjection, type RuntimeEventStoreRow } from '../features/runtime/event-store.js';
+import {
+  createRuntimeEventSseStream,
+  type RuntimeEventStreamConfiguration,
+} from '../features/runtime/live-event-stream.js';
 import {
   createDefaultBrowserAuthProvider,
   hasValidCsrfToken,
   type BrowserAuthContext,
   type BrowserAuthProvider,
 } from '../features/auth/browser-auth.js';
+import { LocalAuthHttpController } from '../features/auth/local-auth-http.js';
+import {
+  LocalAuthValidationError,
+  LocalUserAlreadyExistsError,
+  type LocalAuthService,
+} from '../features/auth/local-auth-service.js';
+import { PasswordValidationError } from '../features/auth/password-hasher.js';
 import {
   buildAdminControlPaneOverview,
   buildCustomerControlPaneOverview,
 } from '../features/control-pane/overview.js';
+import { listControlPaneSections } from '../features/control-pane/registry.js';
 import { AuthorizationError, assertProjectPermission } from '../features/iam/authorization.js';
+import {
+  ProjectApiKeyValidationError,
+  type ProjectApiKeyService,
+  type ProjectApiKeyRecord,
+} from '../features/iam/project-api-keys.js';
 import {
   CustomRoleNotFoundError,
   CustomRolePrivilegeEscalationError,
@@ -139,11 +172,20 @@ export interface CreateAppOptions {
   readonly scheduleService?: ScheduleService;
   readonly processorRegistryService?: ProcessorRegistryService;
   readonly runtimeEventStore?: RuntimeEventStoreProjection;
+  readonly runtimeEventStream?: RuntimeEventStreamConfiguration;
+  readonly browserAssets?: BrowserAssets;
+  readonly localAuthService?: LocalAuthService;
+  readonly secureBrowserCookies?: boolean;
+  readonly readinessCheck?: () => Promise<void>;
+  readonly projectApiKeyService?: ProjectApiKeyService;
+  readonly agentAuthService?: AgentAuthService;
+  readonly securityAuditSink?: SecurityAuditSink;
 }
 
 const unsafeMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const adminReadPermission = 'admin:read';
 const projectReadPermission = 'project:read';
+const maximumRequestBodyBytes = 1024 * 1024;
 
 export function createApp(options: CreateAppOptions = {}): Hono<AppEnvironment> {
   const app = new Hono<AppEnvironment>();
@@ -153,10 +195,18 @@ export function createApp(options: CreateAppOptions = {}): Hono<AppEnvironment> 
     allowedOrigins: options.allowedBrowserOrigins ?? [],
     browserAuthProvider,
   });
+  const localAuthHttpController = options.localAuthService === undefined
+    ? undefined
+    : new LocalAuthHttpController({
+        allowedOrigins: options.allowedBrowserOrigins ?? [],
+        authService: options.localAuthService,
+        secureCookies: options.secureBrowserCookies ?? false,
+      });
+  const securityAuditSink = options.securityAuditSink ?? new NoopSecurityAuditSink();
   const customRoleService =
     options.customRoleService ??
     new CustomRoleService({
-      auditSink: new NoopSecurityAuditSink(),
+      auditSink: securityAuditSink,
       repository: new InMemoryCustomRoleRepository(),
     });
   const jobService = options.jobService;
@@ -164,6 +214,15 @@ export function createApp(options: CreateAppOptions = {}): Hono<AppEnvironment> 
   const scheduleService = options.scheduleService;
   const processorRegistryService = options.processorRegistryService;
   const runtimeEventStore = options.runtimeEventStore;
+  const runtimeEventStream = options.runtimeEventStream ?? {};
+
+  app.use(
+    '*',
+    bodyLimit({
+      maxSize: maximumRequestBodyBytes,
+      onError: (context) => context.json({ error: 'payload_too_large' }, 413),
+    }),
+  );
 
   app.get('/health', (context) =>
     context.json({
@@ -171,6 +230,49 @@ export function createApp(options: CreateAppOptions = {}): Hono<AppEnvironment> 
       status: 'ok',
     }),
   );
+
+  app.get('/ready', async (context) => {
+    try {
+      await options.readinessCheck?.();
+      return context.json({
+        service: '@helix/control-plane',
+        status: 'ready',
+      });
+    } catch {
+      return context.json(
+        {
+          service: '@helix/control-plane',
+          status: 'unavailable',
+        },
+        503,
+        { 'cache-control': 'no-store' },
+      );
+    }
+  });
+
+  app.get('/login', (context) => {
+    if (localAuthHttpController === undefined) {
+      return context.json({ error: 'local_auth_not_configured' }, 503);
+    }
+
+    return localAuthHttpController.renderLogin(context.req.raw);
+  });
+
+  app.post('/auth/login', (context) => {
+    if (localAuthHttpController === undefined) {
+      return context.json({ error: 'local_auth_not_configured' }, 503);
+    }
+
+    return localAuthHttpController.login(context.req.raw);
+  });
+
+  app.post('/auth/logout', browserSecurity, (context) => {
+    if (localAuthHttpController === undefined) {
+      return context.json({ error: 'local_auth_not_configured' }, 503);
+    }
+
+    return localAuthHttpController.logout(context.req.raw);
+  });
 
   app.post('/webhooks/stripe', async (context) => {
     if (options.stripeBillingWebhookHandler === undefined) {
@@ -198,6 +300,42 @@ export function createApp(options: CreateAppOptions = {}): Hono<AppEnvironment> 
 
       throw error;
     }
+  });
+
+  app.post('/api/v1/agents/token', async (context) => {
+    if (options.agentAuthService === undefined) {
+      return context.json({ error: 'agent_auth_service_not_configured' }, 503);
+    }
+
+    const body = await readJsonObject(context);
+
+    if (!body.ok) {
+      return context.json({ error: body.error }, 400);
+    }
+
+    const request = exchangeAgentRegistrationCredentialRequestSchema.safeParse(body.value);
+
+    if (!request.success) {
+      return context.json({ error: 'invalid_agent_registration_credential' }, 400);
+    }
+
+    const issued = await options.agentAuthService.exchangeRegistrationCredential(
+      request.data.registrationCredential,
+    );
+
+    if (issued === null) {
+      return context.json({ error: 'invalid_agent_registration_credential' }, 401);
+    }
+
+    return context.json(
+      {
+        tokenId: issued.tokenId,
+        token: issued.token,
+        expiresAt: issued.expiresAt.toISOString(),
+      },
+      200,
+      { 'cache-control': 'no-store' },
+    );
   });
 
   app.use('/api/v1/*', createApiAuthMiddleware(options.apiAuthProvider));
@@ -458,18 +596,33 @@ export function createApp(options: CreateAppOptions = {}): Hono<AppEnvironment> 
         return context.json({ error: 'workflow_not_found' }, 404);
       }
 
-      const result = await runtimeEventStore.list({
+      const streamInput = {
         tenantId: authContext.tenantId,
         projectId: authContext.projectId,
         workflowId: workflowId.data,
         after: context.req.query('cursor') ?? null,
         limit,
-      });
+      };
+      const initial = await runtimeEventStore.list(streamInput);
 
-      return new Response(formatSseEvents(result.events), {
+      return new Response(createRuntimeEventSseStream({
+        ...runtimeEventStream,
+        store: runtimeEventStore,
+        input: streamInput,
+        initial,
+        reauthorize: createStreamAuthorizationCheck(
+          options.apiAuthProvider,
+          context.req.raw,
+          authContext,
+          'workflows:read',
+        ),
+        signal: context.req.raw.signal,
+      }), {
         headers: {
-          'cache-control': 'no-cache',
+          'cache-control': 'no-cache, no-transform',
+          connection: 'keep-alive',
           'content-type': 'text/event-stream; charset=utf-8',
+          'x-accel-buffering': 'no',
         },
       });
     } catch (error) {
@@ -1013,19 +1166,35 @@ export function createApp(options: CreateAppOptions = {}): Hono<AppEnvironment> 
     try {
       const authContext = context.get('apiAuth');
       assertProjectPermission(authContext, { tenantId: authContext.tenantId, projectId: authContext.projectId }, 'jobs:read');
-      const result = await runtimeEventStore.list({
+      const streamInput = {
         tenantId: authContext.tenantId,
         projectId: authContext.projectId,
+        eventDomain: 'job' as const,
         workflowId: parsedWorkflowId?.data,
-        metadata,
+        metadata: Object.keys(metadata).length === 0 ? undefined : metadata,
         after: context.req.query('cursor') ?? null,
         limit,
-      });
+      };
+      const initial = await runtimeEventStore.list(streamInput);
 
-      return new Response(formatSseEvents(result.events), {
+      return new Response(createRuntimeEventSseStream({
+        ...runtimeEventStream,
+        store: runtimeEventStore,
+        input: streamInput,
+        initial,
+        reauthorize: createStreamAuthorizationCheck(
+          options.apiAuthProvider,
+          context.req.raw,
+          authContext,
+          'jobs:read',
+        ),
+        signal: context.req.raw.signal,
+      }), {
         headers: {
-          'cache-control': 'no-cache',
+          'cache-control': 'no-cache, no-transform',
+          connection: 'keep-alive',
           'content-type': 'text/event-stream; charset=utf-8',
+          'x-accel-buffering': 'no',
         },
       });
     } catch (error) {
@@ -1409,6 +1578,178 @@ export function createApp(options: CreateAppOptions = {}): Hono<AppEnvironment> 
     (context) => context.json(buildCustomerControlPaneOverview(context.get('browserAuth'))),
   );
 
+  app.get(
+    '/browser/api/v1/project-api-keys',
+    browserSecurity,
+    requireBrowserPermission(
+      'project_api_keys:read',
+      'missing_project_api_key_read_permission',
+    ),
+    async (context) => {
+      if (options.projectApiKeyService === undefined) {
+        return context.json({ error: 'project_api_key_service_not_configured' }, 503);
+      }
+
+      const browserAuth = context.get('browserAuth');
+      const keys = await options.projectApiKeyService.listProjectApiKeys(
+        toAuthContext(browserAuth),
+        { tenantId: browserAuth.tenantId, projectId: browserAuth.projectId },
+      );
+      return context.json({ projectApiKeys: keys.map(toProjectApiKeyResponse) });
+    },
+  );
+
+  app.post(
+    '/browser/api/v1/project-api-keys',
+    browserSecurity,
+    requireBrowserPermission(
+      'project_api_keys:create',
+      'missing_project_api_key_create_permission',
+    ),
+    async (context) => {
+      if (options.projectApiKeyService === undefined) {
+        return context.json({ error: 'project_api_key_service_not_configured' }, 503);
+      }
+
+      const body = await readJsonObject(context);
+
+      if (!body.ok) {
+        return context.json({ error: body.error }, 400);
+      }
+
+      try {
+        const browserAuth = context.get('browserAuth');
+        const created = await options.projectApiKeyService.createProjectApiKey(
+          toAuthContext(browserAuth),
+          {
+            tenantId: browserAuth.tenantId,
+            projectId: browserAuth.projectId,
+            name: getRequiredString(body.value, 'name'),
+            permissions: getPermissionArray(body.value, 'permissions'),
+          },
+        );
+        return context.json(created, 201, { 'cache-control': 'no-store' });
+      } catch (error) {
+        return handleMachineCredentialAdminError(context, error);
+      }
+    },
+  );
+
+  app.delete(
+    '/browser/api/v1/project-api-keys/:keyId',
+    browserSecurity,
+    requireBrowserPermission(
+      'project_api_keys:revoke',
+      'missing_project_api_key_revoke_permission',
+    ),
+    async (context) => {
+      if (options.projectApiKeyService === undefined) {
+        return context.json({ error: 'project_api_key_service_not_configured' }, 503);
+      }
+
+      const keyId = uuidV7Schema.safeParse(context.req.param('keyId'));
+
+      if (!keyId.success) {
+        return context.json({ error: 'invalid_project_api_key_id' }, 400);
+      }
+
+      const browserAuth = context.get('browserAuth');
+      try {
+        await options.projectApiKeyService.revokeProjectApiKey(
+          toAuthContext(browserAuth),
+          {
+            tenantId: browserAuth.tenantId,
+            projectId: browserAuth.projectId,
+            id: keyId.data,
+          },
+        );
+        return context.body(null, 204);
+      } catch (error) {
+        return handleMachineCredentialAdminError(context, error);
+      }
+    },
+  );
+
+  app.get(
+    '/browser/api/v1/agents',
+    browserSecurity,
+    requireBrowserPermission('agents:read', 'missing_agent_read_permission'),
+    async (context) => {
+      if (options.agentAuthService === undefined) {
+        return context.json({ error: 'agent_auth_service_not_configured' }, 503);
+      }
+
+      const browserAuth = context.get('browserAuth');
+      const agents = await options.agentAuthService.listAgents(
+        toAuthContext(browserAuth),
+        { tenantId: browserAuth.tenantId, projectId: browserAuth.projectId },
+      );
+      return context.json({ agents: agents.map(toAgentResponse) });
+    },
+  );
+
+  app.post(
+    '/browser/api/v1/agents',
+    browserSecurity,
+    requireBrowserPermission('agents:register', 'missing_agent_register_permission'),
+    async (context) => {
+      if (options.agentAuthService === undefined) {
+        return context.json({ error: 'agent_auth_service_not_configured' }, 503);
+      }
+
+      const body = await readJsonObject(context);
+
+      if (!body.ok) {
+        return context.json({ error: body.error }, 400);
+      }
+
+      try {
+        const browserAuth = context.get('browserAuth');
+        const registered = await options.agentAuthService.registerAgent(
+          toAuthContext(browserAuth),
+          {
+            tenantId: browserAuth.tenantId,
+            projectId: browserAuth.projectId,
+            name: getRequiredString(body.value, 'name'),
+            permissions: getPermissionArray(body.value, 'permissions'),
+          },
+        );
+        return context.json(registered, 201, { 'cache-control': 'no-store' });
+      } catch (error) {
+        return handleMachineCredentialAdminError(context, error);
+      }
+    },
+  );
+
+  app.delete(
+    '/browser/api/v1/agents/:agentId',
+    browserSecurity,
+    requireBrowserPermission('agents:revoke', 'missing_agent_revoke_permission'),
+    async (context) => {
+      if (options.agentAuthService === undefined) {
+        return context.json({ error: 'agent_auth_service_not_configured' }, 503);
+      }
+
+      const agentId = uuidV7Schema.safeParse(context.req.param('agentId'));
+
+      if (!agentId.success) {
+        return context.json({ error: 'invalid_agent_id' }, 400);
+      }
+
+      const browserAuth = context.get('browserAuth');
+      try {
+        await options.agentAuthService.revokeAgent(toAuthContext(browserAuth), {
+          tenantId: browserAuth.tenantId,
+          projectId: browserAuth.projectId,
+          id: agentId.data,
+        });
+        return context.body(null, 204);
+      } catch (error) {
+        return handleMachineCredentialAdminError(context, error);
+      }
+    },
+  );
+
   app.use('/admin', browserSecurity);
   app.use('/admin/*', browserSecurity);
   app.use('/admin', requireBrowserPermission(adminReadPermission, 'missing_admin_read_permission'));
@@ -1416,6 +1757,91 @@ export function createApp(options: CreateAppOptions = {}): Hono<AppEnvironment> 
 
   app.get('/admin/api/v1/session', (context) =>
     context.json(toSessionResponse(context.get('browserAuth'))),
+  );
+
+  app.get(
+    '/admin/api/v1/users',
+    requireBrowserPermission('iam:users:read', 'missing_user_read_permission'),
+    async (context) => {
+      if (options.localAuthService === undefined) {
+        return context.json({ error: 'local_auth_not_configured' }, 503);
+      }
+
+      const browserAuth = context.get('browserAuth');
+      const users = await options.localAuthService.listUsers(
+        toAuthContext(browserAuth),
+        { tenantId: browserAuth.tenantId, projectId: browserAuth.projectId },
+      );
+      return context.json({ users: users.map(toLocalUserResponse) });
+    },
+  );
+
+  app.post(
+    '/admin/api/v1/users',
+    requireBrowserPermission('iam:users:write', 'missing_user_write_permission'),
+    async (context) => {
+      if (options.localAuthService === undefined) {
+        return context.json({ error: 'local_auth_not_configured' }, 503);
+      }
+
+      const body = await readJsonObject(context);
+
+      if (!body.ok) {
+        return context.json({ error: body.error }, 400);
+      }
+
+      try {
+        const browserAuth = context.get('browserAuth');
+        const user = await options.localAuthService.createUser(
+          {
+            actorContext: toAuthContext(browserAuth),
+            email: getRequiredString(body.value, 'email'),
+            password: getRequiredString(body.value, 'password'),
+            displayName: getRequiredString(body.value, 'displayName'),
+            tenantId: browserAuth.tenantId,
+            organizationId: browserAuth.organizationId,
+            projectId: browserAuth.projectId,
+            permissions: getPermissionArray(body.value, 'permissions'),
+          },
+          securityAuditSink,
+        );
+        return context.json({ user: toLocalUserResponse(user) }, 201);
+      } catch (error) {
+        return handleLocalAuthAdminError(context, error);
+      }
+    },
+  );
+
+  app.delete(
+    '/admin/api/v1/users/:userId',
+    requireBrowserPermission('iam:users:write', 'missing_user_write_permission'),
+    async (context) => {
+      if (options.localAuthService === undefined) {
+        return context.json({ error: 'local_auth_not_configured' }, 503);
+      }
+
+      const browserAuth = context.get('browserAuth');
+      const userId = context.req.param('userId');
+
+      if (userId === browserAuth.memberId) {
+        return context.json({ error: 'cannot_disable_current_user' }, 400);
+      }
+
+      const disabled = await options.localAuthService.disableUser(
+        userId,
+        { tenantId: browserAuth.tenantId, projectId: browserAuth.projectId },
+        {
+          actorContext: toAuthContext(browserAuth),
+          auditSink: securityAuditSink,
+        },
+      );
+
+      if (!disabled) {
+        return context.json({ error: 'local_user_not_found' }, 404);
+      }
+
+      return context.body(null, 204);
+    },
   );
 
   app.get('/admin/api/v1/control-pane/overview', (context) =>
@@ -1450,6 +1876,45 @@ export function createApp(options: CreateAppOptions = {}): Hono<AppEnvironment> 
       nextCursor: events.nextCursor,
       rawDataPolicy: 'Raw payloads and logs are hidden by default.',
     });
+  });
+
+  app.get('/admin/api/v1/job-views', async (context) => {
+    if (jobService === undefined) {
+      return context.json({ error: 'job_service_not_configured' }, 503);
+    }
+
+    try {
+      const browserAuth = context.get('browserAuth');
+      const scope = {
+        tenantId: browserAuth.tenantId,
+        projectId: browserAuth.projectId,
+      };
+      const authContext = toAuthContext(browserAuth);
+      const jobs = await jobService.listJobs(authContext, scope);
+      const histories = await Promise.all(
+        jobs.map((job) =>
+          jobService.getJobHistory(authContext, { ...scope, jobId: job.id }),
+        ),
+      );
+      const details = histories
+        .filter((history): history is NonNullable<typeof history> => history !== null)
+        .map(toAdminJobDetail);
+      const summaries = jobs.map((job) => toAdminJobSummary(job, details));
+
+      return context.json({
+        audience: 'admin',
+        tenantId: browserAuth.tenantId,
+        projectId: browserAuth.projectId,
+        mode: 'read_only',
+        jobs: summaries,
+        dlq: summaries.filter((job) => job.state === 'dead_lettered'),
+        details,
+        mutations: [],
+        rawDataPolicy: 'Raw payloads and logs are hidden by default.',
+      });
+    } catch (error) {
+      return handleJobApiError(context, error);
+    }
   });
 
   app.get('/admin/api/v1/iam/custom-roles', async (context) => {
@@ -1531,9 +1996,18 @@ export function createApp(options: CreateAppOptions = {}): Hono<AppEnvironment> 
     }
   });
 
-  app.get('/', browserSecurity, renderCustomerRoute);
-  app.get('/admin', renderAdminRoute);
-  app.get('/admin/*', renderAdminRoute);
+  for (const customerSsrPath of listControlPaneSections('customer').map(
+    (section) => section.path,
+  )) {
+    app.get(
+      customerSsrPath,
+      browserSecurity,
+      requireBrowserPermission(projectReadPermission, 'missing_project_read_permission'),
+      (context) => renderCustomerRoute(context, options.browserAssets),
+    );
+  }
+  app.get('/admin', (context) => renderAdminRoute(context, options.browserAssets));
+  app.get('/admin/*', (context) => renderAdminRoute(context, options.browserAssets));
 
   return app;
 }
@@ -1586,6 +2060,36 @@ function createApiAuthMiddleware(
   };
 }
 
+function createStreamAuthorizationCheck(
+  apiAuthProvider: ApiAuthProvider | undefined,
+  request: Request,
+  initialAuth: AuthContext,
+  permission: Permission,
+): () => Promise<boolean> {
+  return async () => {
+    if (apiAuthProvider === undefined) {
+      return false;
+    }
+
+    try {
+      const refreshed = await apiAuthProvider.authenticate({
+        headers: request.headers,
+        method: request.method,
+        url: new URL(request.url),
+      });
+
+      return refreshed !== null &&
+        refreshed.tenantId === initialAuth.tenantId &&
+        refreshed.projectId === initialAuth.projectId &&
+        refreshed.principal.type === initialAuth.principal.type &&
+        refreshed.principal.id === initialAuth.principal.id &&
+        refreshed.permissions.includes(permission);
+    } catch {
+      return false;
+    }
+  };
+}
+
 function requireBrowserPermission(
   permission: string,
   error: string,
@@ -1601,32 +2105,67 @@ function requireBrowserPermission(
   };
 }
 
-async function renderCustomerRoute(context: Context<AppEnvironment>): Promise<Response> {
+async function renderCustomerRoute(
+  context: Context<AppEnvironment>,
+  browserAssets?: BrowserAssets,
+): Promise<Response> {
   const browserAuth = context.get('browserAuth');
+  const scriptNonce = createBrowserDocumentNonce();
   const stream = await renderCustomerDocumentStream(
     new URL(context.req.url).pathname,
     {
       tenantId: browserAuth.tenantId,
       projectId: browserAuth.projectId,
     },
+    browserAssets,
+    scriptNonce,
   );
 
   return new Response(stream, {
-    headers: {
-      'content-type': 'text/html; charset=utf-8',
-    },
+    headers: browserDocumentHeaders(scriptNonce),
   });
 }
 
-async function renderAdminRoute(context: Context<AppEnvironment>): Promise<Response> {
+async function renderAdminRoute(
+  context: Context<AppEnvironment>,
+  browserAssets?: BrowserAssets,
+): Promise<Response> {
+  const scriptNonce = createBrowserDocumentNonce();
   const stream = await renderAdminDocumentStream(
     new URL(context.req.url).pathname,
+    browserAssets,
+    scriptNonce,
   );
 
   return new Response(stream, {
-    headers: {
-      'content-type': 'text/html; charset=utf-8',
-    },
+    headers: browserDocumentHeaders(scriptNonce),
+  });
+}
+
+function createBrowserDocumentNonce(): string {
+  return randomBytes(18).toString('base64url');
+}
+
+function browserDocumentHeaders(scriptNonce: string): Headers {
+  return new Headers({
+    'cache-control': 'no-store',
+    'content-security-policy': [
+      "default-src 'self'",
+      `script-src 'self' 'nonce-${scriptNonce}'`,
+      "style-src 'self'",
+      "connect-src 'self'",
+      "img-src 'self' data:",
+      "font-src 'self'",
+      "object-src 'none'",
+      "base-uri 'none'",
+      "form-action 'self'",
+      "frame-ancestors 'none'",
+    ].join('; '),
+    'content-type': 'text/html; charset=utf-8',
+    'cross-origin-opener-policy': 'same-origin',
+    'referrer-policy': 'no-referrer',
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
   });
 }
 
@@ -1660,6 +2199,12 @@ function createBrowserSecurityMiddleware(input: {
     });
 
     if (browserAuth === null) {
+      if (shouldRedirectToLogin(context.req.raw)) {
+        const requestUrl = new URL(context.req.url);
+        const returnTo = `${requestUrl.pathname}${requestUrl.search}`;
+        return context.redirect(`/login?next=${encodeURIComponent(returnTo)}`, 302);
+      }
+
       return context.json(
         {
           error: 'unauthenticated_browser_session',
@@ -1673,7 +2218,7 @@ function createBrowserSecurityMiddleware(input: {
 
     if (
       unsafeMethods.has(context.req.method) &&
-      !hasValidCsrfToken(context.req.raw.headers)
+      !hasValidCsrfToken(context.req.raw.headers, browserAuth)
     ) {
       return context.json(
         {
@@ -1697,7 +2242,17 @@ function toSessionResponse(authContext: BrowserAuthContext) {
     memberId: authContext.memberId,
     principal: authContext.principal,
     permissions: authContext.permissions,
+    email: authContext.email ?? null,
+    displayName: authContext.displayName ?? null,
   };
+}
+
+function shouldRedirectToLogin(request: Request): boolean {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return false;
+  }
+
+  return request.headers.get('accept')?.includes('text/html') ?? false;
 }
 
 function getBrowserOriginDecision(
@@ -1765,6 +2320,76 @@ function toAuthContext(browserAuth: BrowserAuthContext): AuthContext {
     projectId: browserAuth.projectId,
     principal: browserAuth.principal,
     permissions: [...browserAuth.permissions] as Permission[],
+  };
+}
+
+interface AdminJobDetail {
+  readonly jobId: string;
+  readonly attempts: readonly ReturnType<typeof toAdminAttemptSummary>[];
+  readonly leases: readonly ReturnType<typeof toAdminLeaseSummary>[];
+}
+
+function toAdminJobSummary(job: JobRecord, details: readonly AdminJobDetail[]) {
+  const detail = details.find((candidate) => candidate.jobId === job.id);
+  const latestFailure = detail?.attempts
+    .slice()
+    .reverse()
+    .find((attempt) => attempt.state === 'failed') ?? null;
+
+  return {
+    id: job.id,
+    state: job.state,
+    priority: job.priority,
+    maxAttempts: job.maxAttempts,
+    attemptCount: job.attemptCount,
+    readyAt: job.readyAt,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    finishedAt: job.finishedAt,
+    latestFailureCode: latestFailure?.failureCode ?? null,
+    latestFailureMessage: null,
+  };
+}
+
+function toAdminJobDetail(history: {
+  readonly job: JobRecord;
+  readonly attempts: readonly JobAttemptRecord[];
+  readonly leases: readonly JobLeaseRecord[];
+}): AdminJobDetail {
+  return {
+    jobId: history.job.id,
+    attempts: history.attempts.map(toAdminAttemptSummary),
+    leases: history.leases.map(toAdminLeaseSummary),
+  };
+}
+
+function toAdminAttemptSummary(attempt: JobAttemptRecord) {
+  return {
+    id: attempt.id,
+    jobId: attempt.jobId,
+    attemptNumber: attempt.attemptNumber,
+    state: attempt.state,
+    agentId: attempt.agentId,
+    startedAt: attempt.startedAt,
+    finishedAt: attempt.finishedAt,
+    failureCode: attempt.failureCode,
+    failureMessage: null,
+  };
+}
+
+function toAdminLeaseSummary(lease: JobLeaseRecord) {
+  return {
+    id: lease.id,
+    jobId: lease.jobId,
+    attemptId: lease.attemptId,
+    agentId: lease.agentId,
+    state: lease.state,
+    acquiredAt: lease.acquiredAt,
+    expiresAt: lease.expiresAt,
+    lastHeartbeatAt: lease.lastHeartbeatAt,
+    releasedAt: lease.releasedAt,
+    expiredAt: lease.expiredAt,
+    canceledAt: lease.canceledAt,
   };
 }
 
@@ -1860,6 +2485,109 @@ function getStringArrayField(body: Record<string, unknown>, field: string): read
   return value as string[];
 }
 
+function getRequiredString(body: Record<string, unknown>, field: string): string {
+  const value = body[field];
+
+  if (typeof value !== 'string') {
+    throw new LocalAuthValidationError(`${field} must be a string.`);
+  }
+
+  return value;
+}
+
+function getPermissionArray(
+  body: Record<string, unknown>,
+  field: string,
+): Permission[] {
+  const value = body[field];
+
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
+    throw new LocalAuthValidationError(`${field} must be a string array.`);
+  }
+
+  return value as Permission[];
+}
+
+function toLocalUserResponse(user: {
+  readonly id: string;
+  readonly email: string;
+  readonly displayName: string;
+  readonly disabledAt: Date | null;
+  readonly createdAt: Date;
+  readonly updatedAt: Date;
+}) {
+  return {
+    id: user.id,
+    email: user.email,
+    displayName: user.displayName,
+    disabledAt: user.disabledAt?.toISOString() ?? null,
+    createdAt: user.createdAt.toISOString(),
+    updatedAt: user.updatedAt.toISOString(),
+  };
+}
+
+function handleLocalAuthAdminError(
+  context: Context<AppEnvironment>,
+  error: unknown,
+): Response {
+  if (error instanceof AuthorizationError) {
+    return context.json({ error: error.reason }, 403);
+  }
+
+  if (error instanceof LocalUserAlreadyExistsError) {
+    return context.json({ error: 'local_user_already_exists' }, 409);
+  }
+
+  if (error instanceof LocalAuthValidationError || error instanceof PasswordValidationError) {
+    return context.json({ error: 'invalid_local_user' }, 400);
+  }
+
+  throw error;
+}
+
+function toProjectApiKeyResponse(record: ProjectApiKeyRecord) {
+  return {
+    id: record.id,
+    name: record.name,
+    keyPrefix: record.keyPrefix,
+    permissions: record.permissions,
+    revokedAt: record.revokedAt?.toISOString() ?? null,
+    createdAt: record.createdAt.toISOString(),
+    updatedAt: record.updatedAt.toISOString(),
+  };
+}
+
+function toAgentResponse(record: AgentRecord) {
+  return {
+    id: record.id,
+    name: record.name,
+    credentialPrefix: record.credentialPrefix,
+    permissions: record.permissions,
+    revokedAt: record.revokedAt?.toISOString() ?? null,
+    createdAt: record.createdAt.toISOString(),
+    updatedAt: record.updatedAt.toISOString(),
+  };
+}
+
+function handleMachineCredentialAdminError(
+  context: Context<AppEnvironment>,
+  error: unknown,
+): Response {
+  if (error instanceof AuthorizationError) {
+    return context.json({ error: error.reason }, 403);
+  }
+
+  if (
+    error instanceof ProjectApiKeyValidationError ||
+    error instanceof AgentValidationError ||
+    error instanceof LocalAuthValidationError
+  ) {
+    return context.json({ error: 'invalid_machine_credential_request' }, 400);
+  }
+
+  throw error;
+}
+
 function parseMetadataFilters(query: Record<string, string>): Readonly<Record<string, string>> | null {
   const filters: Record<string, string> = {};
 
@@ -1887,25 +2615,6 @@ function parsePositiveIntegerQuery(value: string | null, defaultValue: number, m
 
   const parsed = Number.parseInt(value, 10);
   return Number.isInteger(parsed) && parsed >= 1 && parsed <= maxValue ? parsed : null;
-}
-
-function formatSseEvents(events: readonly RuntimeEventStoreRow[]): string {
-  return events
-    .map((event) => [
-      `id: ${event.cursor}`,
-      `event: ${event.eventType}`,
-      `data: ${JSON.stringify({
-        id: event.eventId,
-        type: event.eventType,
-        version: event.eventVersion,
-        orderingKey: event.orderingKey,
-        payload: event.payload,
-        occurredAt: event.occurredAt.toISOString(),
-        recordedAt: event.recordedAt.toISOString(),
-      })}`,
-      '',
-    ].join('\n'))
-    .join('\n');
 }
 
 function handleScheduleApiError(

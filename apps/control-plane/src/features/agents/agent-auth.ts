@@ -1,16 +1,28 @@
 import type { Kysely, Selectable } from 'kysely';
-import type { AuthContext, Permission, TenantProjectScope } from '@helix/contracts';
+import {
+  permissionCatalog,
+  type AuthContext,
+  type Permission,
+  type TenantProjectScope,
+} from '@helix/contracts';
 
 import type { HelixDatabase } from '../../db/schema.js';
 
-import { assertProjectPermission } from '../iam/authorization.js';
-import type { SecurityAuditSink } from '../iam/security-audit.js';
 import {
+  assertCanDelegatePermissions,
+  assertProjectPermission,
+} from '../iam/authorization.js';
+import {
+  insertSecurityAuditEvent,
+  type SecurityAuditEvent,
+  type SecurityAuditSink,
+} from '../iam/security-audit.js';
+import {
+  hashTokenSecret,
   parseDottedSecret,
   randomSecretPart,
   randomUuidV7LikeId,
-  sha256Hex,
-  timingSafeEqualHex,
+  verifyTokenSecret,
 } from '../iam/token-secrets.js';
 
 const defaultTokenTtlMillis = 15 * 60 * 1000;
@@ -43,15 +55,28 @@ export interface AgentTokenRecord extends TenantProjectScope {
 
 export interface AgentRepository {
   insertAgent(record: AgentRecord): Promise<void>;
+  insertAgentWithAudit?(record: AgentRecord, event: SecurityAuditEvent): Promise<void>;
   findAgentById(id: string): Promise<AgentRecord | null>;
   findAgentByCredentialPrefix(credentialPrefix: string): Promise<AgentRecord | null>;
+  listAgents(input: TenantProjectScope): Promise<AgentRecord[]>;
   markAgentRevoked(input: {
     readonly id: string;
     readonly revokedAt: Date;
     readonly revokedByType: string;
     readonly revokedById: string;
   }): Promise<void>;
+  markAgentRevokedWithAudit?(input: {
+    readonly id: string;
+    readonly revokedAt: Date;
+    readonly revokedByType: string;
+    readonly revokedById: string;
+    readonly auditEvent: SecurityAuditEvent;
+  }): Promise<void>;
   insertAgentToken(record: AgentTokenRecord): Promise<void>;
+  insertAgentTokenWithAudit?(
+    record: AgentTokenRecord,
+    event: SecurityAuditEvent,
+  ): Promise<void>;
   findAgentTokenByPrefix(tokenPrefix: string): Promise<AgentTokenRecord | null>;
 }
 
@@ -70,6 +95,13 @@ export interface IssuedAgentToken {
   readonly tokenId: string;
   readonly token: string;
   readonly expiresAt: Date;
+}
+
+export class AgentValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AgentValidationError';
+  }
 }
 
 export interface RevokeAgentInput extends TenantProjectScope {
@@ -93,7 +125,7 @@ export class KyselyAgentRepository implements AgentRepository {
         name: record.name,
         credential_prefix: record.credentialPrefix,
         credential_hash_sha256: record.credentialHashSha256,
-        permissions_json: record.permissions,
+        permissions_json: JSON.stringify(record.permissions),
         created_by_type: record.createdByType,
         created_by_id: record.createdById,
         revoked_at: record.revokedAt,
@@ -103,6 +135,16 @@ export class KyselyAgentRepository implements AgentRepository {
         updated_at: record.updatedAt,
       })
       .execute();
+  }
+
+  async insertAgentWithAudit(
+    record: AgentRecord,
+    event: SecurityAuditEvent,
+  ): Promise<void> {
+    await this.db.transaction().execute(async (transaction) => {
+      await new KyselyAgentRepository(transaction).insertAgent(record);
+      await insertSecurityAuditEvent(transaction, event);
+    });
   }
 
   async findAgentById(id: string): Promise<AgentRecord | null> {
@@ -125,6 +167,19 @@ export class KyselyAgentRepository implements AgentRepository {
     return row === undefined ? null : toAgentRecord(row);
   }
 
+  async listAgents(input: TenantProjectScope): Promise<AgentRecord[]> {
+    const rows = await this.db
+      .selectFrom('agents')
+      .selectAll()
+      .where('tenant_id', '=', input.tenantId)
+      .where('project_id', '=', input.projectId)
+      .orderBy('created_at', 'desc')
+      .orderBy('id', 'asc')
+      .execute();
+
+    return rows.map(toAgentRecord);
+  }
+
   async markAgentRevoked(input: {
     readonly id: string;
     readonly revokedAt: Date;
@@ -143,6 +198,19 @@ export class KyselyAgentRepository implements AgentRepository {
       .execute();
   }
 
+  async markAgentRevokedWithAudit(input: {
+    readonly id: string;
+    readonly revokedAt: Date;
+    readonly revokedByType: string;
+    readonly revokedById: string;
+    readonly auditEvent: SecurityAuditEvent;
+  }): Promise<void> {
+    await this.db.transaction().execute(async (transaction) => {
+      await new KyselyAgentRepository(transaction).markAgentRevoked(input);
+      await insertSecurityAuditEvent(transaction, input.auditEvent);
+    });
+  }
+
   async insertAgentToken(record: AgentTokenRecord): Promise<void> {
     await this.db
       .insertInto('agent_tokens')
@@ -153,12 +221,22 @@ export class KyselyAgentRepository implements AgentRepository {
         agent_id: record.agentId,
         token_prefix: record.tokenPrefix,
         token_hash_sha256: record.tokenHashSha256,
-        permissions_json: record.permissions,
+        permissions_json: JSON.stringify(record.permissions),
         expires_at: record.expiresAt,
         revoked_at: record.revokedAt,
         created_at: record.createdAt,
       })
       .execute();
+  }
+
+  async insertAgentTokenWithAudit(
+    record: AgentTokenRecord,
+    event: SecurityAuditEvent,
+  ): Promise<void> {
+    await this.db.transaction().execute(async (transaction) => {
+      await new KyselyAgentRepository(transaction).insertAgentToken(record);
+      await insertSecurityAuditEvent(transaction, event);
+    });
   }
 
   async findAgentTokenByPrefix(tokenPrefix: string): Promise<AgentTokenRecord | null> {
@@ -203,7 +281,9 @@ export class AgentAuthService {
     input: RegisterAgentInput,
   ): Promise<RegisteredAgentCredential> {
     assertProjectPermission(actorContext, input, 'agents:register');
-    assertNonEmptyPermissions(input.permissions);
+    assertNonBlankName(input.name);
+    assertCatalogPermissions(input.permissions);
+    assertCanDelegatePermissions(actorContext, input.permissions);
 
     const createdAt = this.now();
     const id = this.generateId();
@@ -213,9 +293,9 @@ export class AgentAuthService {
       id,
       tenantId: input.tenantId,
       projectId: input.projectId,
-      name: input.name,
+      name: input.name.trim(),
       credentialPrefix,
-      credentialHashSha256: sha256Hex(registrationCredential),
+      credentialHashSha256: hashTokenSecret(registrationCredential),
       permissions: [...input.permissions],
       createdByType: actorContext.principal.type,
       createdById: actorContext.principal.id,
@@ -226,8 +306,7 @@ export class AgentAuthService {
       updatedAt: createdAt,
     };
 
-    await this.repository.insertAgent(record);
-    await this.auditSink.record({
+    const auditEvent: SecurityAuditEvent = {
       id: this.generateId(),
       tenantId: input.tenantId,
       projectId: input.projectId,
@@ -240,9 +319,24 @@ export class AgentAuthService {
         permissions: [...input.permissions],
       },
       occurredAt: createdAt,
-    });
+    };
+
+    if (this.repository.insertAgentWithAudit === undefined) {
+      await this.repository.insertAgent(record);
+      await this.auditSink.record(auditEvent);
+    } else {
+      await this.repository.insertAgentWithAudit(record, auditEvent);
+    }
 
     return { id, credentialPrefix, registrationCredential };
+  }
+
+  async listAgents(
+    actorContext: AuthContext,
+    input: TenantProjectScope,
+  ): Promise<AgentRecord[]> {
+    assertProjectPermission(actorContext, input, 'agents:read');
+    return this.repository.listAgents(input);
   }
 
   async exchangeRegistrationCredential(
@@ -262,7 +356,7 @@ export class AgentAuthService {
       return null;
     }
 
-    if (!timingSafeEqualHex(agent.credentialHashSha256, sha256Hex(parsedCredential.fullSecret))) {
+    if (!await verifyTokenSecret(agent.credentialHashSha256, parsedCredential.fullSecret)) {
       return null;
     }
 
@@ -277,15 +371,14 @@ export class AgentAuthService {
       projectId: agent.projectId,
       agentId: agent.id,
       tokenPrefix,
-      tokenHashSha256: sha256Hex(token),
+      tokenHashSha256: hashTokenSecret(token),
       permissions: [...agent.permissions],
       expiresAt,
       revokedAt: null,
       createdAt,
     };
 
-    await this.repository.insertAgentToken(tokenRecord);
-    await this.auditSink.record({
+    const auditEvent: SecurityAuditEvent = {
       id: this.generateId(),
       tenantId: agent.tenantId,
       projectId: agent.projectId,
@@ -302,7 +395,14 @@ export class AgentAuthService {
         expiresAt: expiresAt.toISOString(),
       },
       occurredAt: createdAt,
-    });
+    };
+
+    if (this.repository.insertAgentTokenWithAudit === undefined) {
+      await this.repository.insertAgentToken(tokenRecord);
+      await this.auditSink.record(auditEvent);
+    } else {
+      await this.repository.insertAgentTokenWithAudit(tokenRecord, auditEvent);
+    }
 
     return { tokenId, token, expiresAt };
   }
@@ -324,7 +424,7 @@ export class AgentAuthService {
       return null;
     }
 
-    if (!timingSafeEqualHex(tokenRecord.tokenHashSha256, sha256Hex(parsedToken.fullSecret))) {
+    if (!await verifyTokenSecret(tokenRecord.tokenHashSha256, parsedToken.fullSecret)) {
       return null;
     }
 
@@ -360,13 +460,13 @@ export class AgentAuthService {
     }
 
     const revokedAt = this.now();
-    await this.repository.markAgentRevoked({
+    const revocation = {
       id: agent.id,
       revokedAt,
       revokedByType: actorContext.principal.type,
       revokedById: actorContext.principal.id,
-    });
-    await this.auditSink.record({
+    };
+    const auditEvent: SecurityAuditEvent = {
       id: this.generateId(),
       tenantId: agent.tenantId,
       projectId: agent.projectId,
@@ -378,7 +478,14 @@ export class AgentAuthService {
         credentialPrefix: agent.credentialPrefix,
       },
       occurredAt: revokedAt,
-    });
+    };
+
+    if (this.repository.markAgentRevokedWithAudit === undefined) {
+      await this.repository.markAgentRevoked(revocation);
+      await this.auditSink.record(auditEvent);
+    } else {
+      await this.repository.markAgentRevokedWithAudit({ ...revocation, auditEvent });
+    }
   }
 }
 
@@ -416,8 +523,22 @@ function toAgentTokenRecord(row: Selectable<HelixDatabase['agent_tokens']>): Age
   };
 }
 
-function assertNonEmptyPermissions(permissions: readonly Permission[]): void {
-  if (permissions.length === 0 || permissions.some((permission) => permission.trim().length === 0)) {
-    throw new Error('At least one explicit permission is required.');
+const catalogPermissions = new Set<string>(permissionCatalog);
+
+function assertCatalogPermissions(permissions: readonly Permission[]): void {
+  if (
+    permissions.length === 0 ||
+    new Set(permissions).size !== permissions.length ||
+    permissions.some((permission) => !catalogPermissions.has(permission))
+  ) {
+    throw new AgentValidationError(
+      'At least one permission from the Helix permission catalog is required.',
+    );
+  }
+}
+
+function assertNonBlankName(name: string): void {
+  if (name.trim().length === 0 || name.length > 128) {
+    throw new AgentValidationError('Agent name must be non-blank and at most 128 characters.');
   }
 }

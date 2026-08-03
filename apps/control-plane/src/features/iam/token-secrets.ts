@@ -1,18 +1,90 @@
-import { pbkdf2Sync, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, pbkdf2, randomBytes, timingSafeEqual } from 'node:crypto';
 
-const TOKEN_SECRET_PEPPER = process.env.TOKEN_SECRET_PEPPER ?? 'control-plane-token-secret-pepper';
+const ephemeralDevelopmentTokenSecretPepper = randomBytes(32);
+const tokenSecretHmacPrefix = 'hmac-sha256:';
+const tokenSecretHmacDomain = 'helix:machine-credential:v1\0';
+const tokenSecretHmacPattern = /^hmac-sha256:([a-f0-9]{64})$/u;
+const legacyTokenSecretHashPattern = /^[a-f0-9]{64}$/u;
 const TOKEN_SECRET_PBKDF2_ITERATIONS = 210_000;
 const TOKEN_SECRET_PBKDF2_KEYLEN = 32;
 const TOKEN_SECRET_PBKDF2_DIGEST = 'sha256';
+const maximumConcurrentLegacyTokenVerifications = 2;
+let activeLegacyTokenVerifications = 0;
 
-export function sha256Hex(value: string): string {
-  return pbkdf2Sync(
-    value,
-    TOKEN_SECRET_PEPPER,
-    TOKEN_SECRET_PBKDF2_ITERATIONS,
-    TOKEN_SECRET_PBKDF2_KEYLEN,
-    TOKEN_SECRET_PBKDF2_DIGEST,
-  ).toString('hex');
+export function hashTokenSecret(
+  value: string,
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const digest = createHmac('sha256', resolveTokenSecretPepper(environment))
+    .update(tokenSecretHmacDomain, 'utf8')
+    .update(value, 'utf8')
+    .digest('hex');
+  return `${tokenSecretHmacPrefix}${digest}`;
+}
+
+export async function verifyTokenSecret(
+  storedHash: string,
+  presentedSecret: string,
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<boolean> {
+  const hmacMatch = tokenSecretHmacPattern.exec(storedHash);
+
+  if (hmacMatch !== null) {
+    const storedDigest = hmacMatch[1];
+    const presentedHash = hashTokenSecret(presentedSecret, environment);
+    const presentedDigest = tokenSecretHmacPattern.exec(presentedHash)?.[1];
+    return storedDigest !== undefined &&
+      presentedDigest !== undefined &&
+      timingSafeEqualHex(storedDigest, presentedDigest);
+  }
+
+  if (!legacyTokenSecretHashPattern.test(storedHash)) {
+    return false;
+  }
+
+  if (activeLegacyTokenVerifications >= maximumConcurrentLegacyTokenVerifications) {
+    return false;
+  }
+
+  activeLegacyTokenVerifications += 1;
+
+  try {
+    return timingSafeEqualHex(
+      storedHash,
+      await deriveLegacyTokenSecretHash(presentedSecret, environment),
+    );
+  } finally {
+    activeLegacyTokenVerifications -= 1;
+  }
+}
+
+function deriveLegacyTokenSecretHash(
+  value: string,
+  environment: Readonly<Record<string, string | undefined>>,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    pbkdf2(
+      value,
+      resolveTokenSecretPepper(environment),
+      TOKEN_SECRET_PBKDF2_ITERATIONS,
+      TOKEN_SECRET_PBKDF2_KEYLEN,
+      TOKEN_SECRET_PBKDF2_DIGEST,
+      (error, derivedKey) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+
+        resolve(derivedKey.toString('hex'));
+      },
+    );
+  });
+}
+
+export function assertTokenSecretConfiguration(
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): void {
+  resolveTokenSecretPepper(environment);
 }
 
 export function timingSafeEqualHex(left: string, right: string): boolean {
@@ -82,4 +154,26 @@ export function parseDottedSecret(
     publicPrefix,
     fullSecret: presentedSecret,
   };
+}
+
+function resolveTokenSecretPepper(
+  environment: Readonly<Record<string, string | undefined>>,
+): string | Buffer {
+  const configured = environment.HELIX_TOKEN_SECRET_PEPPER ?? environment.TOKEN_SECRET_PEPPER;
+
+  if (
+    configured !== undefined &&
+    Buffer.byteLength(configured, 'utf8') >= 32 &&
+    !configured.startsWith('replace-with-')
+  ) {
+    return configured;
+  }
+
+  if (environment.NODE_ENV === 'production') {
+    throw new Error(
+      'HELIX_TOKEN_SECRET_PEPPER must contain at least 32 non-placeholder bytes in production.',
+    );
+  }
+
+  return ephemeralDevelopmentTokenSecretPepper;
 }

@@ -33,7 +33,7 @@ Helix must support operators and users diagnosing distributed execution across p
 
 ## Validation
 
-- Future stream tests cover live SSE delivery, cursor resume, filtered subscriptions, retention expiration, and authorization on resume.
+- Stream tests cover live SSE delivery, cursor resume, filtered subscriptions, retention expiration, and authorization during long-lived connections.
 - Audit/timeline tests verify product history survives restarts and does not depend on log ingestion.
 - Metrics reviews verify fairness and runtime health signals are observable.
 

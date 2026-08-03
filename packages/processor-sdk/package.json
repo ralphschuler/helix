@@ -2,11 +2,28 @@
   "name": "@helix/processor-sdk",
   "version": "0.0.0",
   "private": true,
-  "description": "TypeScript processor SDK shell.",
+  "description": "Typed Helix v1 agent client with job lifecycle helpers and a polling worker loop.",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "types": "./src/index.ts",
   "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "check": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run --passWithNoTests --config ../../vitest.config.ts --dir .",
-    "lint": "eslint . --max-warnings 0"
+    "lint": "eslint . --max-warnings 0 --ignore-pattern 'dist/**' --no-warn-ignored"
   },
-  "type": "module"
+  "type": "module",
+  "dependencies": {
+    "@helix/contracts": "workspace:*"
+  },
+  "devDependencies": {
+    "eslint": "^10.3.0",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.6"
+  }
 }

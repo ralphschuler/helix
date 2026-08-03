@@ -1,0 +1,14 @@
+.git
+.github
+.yarn/cache
+.yarn/install-state.gz
+**/node_modules
+**/dist
+**/coverage
+*.log
+.env
+.env.*
+!.env.example
+.DS_Store
+.idea
+.vscode

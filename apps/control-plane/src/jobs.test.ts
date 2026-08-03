@@ -88,6 +88,7 @@ function createJobsApp(
     readonly ids?: readonly string[];
     readonly now?: () => Date;
     readonly onJobCompleted?: ((job: JobRecord) => Promise<void>) | undefined;
+    readonly onJobCompletionError?: ((error: unknown, job: JobRecord) => void) | undefined;
     readonly processorRepository?: InMemoryProcessorRegistryRepository | undefined;
   } = {},
 ) {
@@ -108,6 +109,7 @@ function createJobsApp(
     ),
     now: options.now ?? (() => new Date('2026-05-15T13:00:00.000Z')),
     onJobCompleted: options.onJobCompleted,
+    onJobCompletionError: options.onJobCompletionError,
     repository,
     processorRepository: options.processorRepository,
   });
@@ -605,6 +607,7 @@ describe('job API', () => {
     }
 
     const completedJobs: JobRecord[] = [];
+    const projectionErrors: { readonly error: unknown; readonly job: JobRecord }[] = [];
     const completeApp = createJobsApp(agentAuth, repository, {
       ids: [
         '01890f42-98c4-7cc3-aa5e-0c567f1d3d53',
@@ -615,6 +618,10 @@ describe('job API', () => {
       now: () => new Date('2026-05-15T13:04:00.000Z'),
       onJobCompleted: async (job) => {
         completedJobs.push(job);
+        throw new Error('workflow projection unavailable');
+      },
+      onJobCompletionError: (error, job) => {
+        projectionErrors.push({ error, job });
       },
     }).app;
     const completionPath = `/api/v1/jobs/${claimBody.claim.job.id}/attempts/${claimBody.claim.attempt.id}/leases/${claimBody.claim.lease.id}/complete`;
@@ -651,6 +658,16 @@ describe('job API', () => {
     expect(completedJobs).toEqual([
       expect.objectContaining({ id: claimBody.claim.job.id, state: 'completed' }),
       expect.objectContaining({ id: claimBody.claim.job.id, state: 'completed' }),
+    ]);
+    expect(projectionErrors).toEqual([
+      expect.objectContaining({
+        error: expect.objectContaining({ message: 'workflow projection unavailable' }),
+        job: expect.objectContaining({ id: claimBody.claim.job.id, state: 'completed' }),
+      }),
+      expect.objectContaining({
+        error: expect.objectContaining({ message: 'workflow projection unavailable' }),
+        job: expect.objectContaining({ id: claimBody.claim.job.id, state: 'completed' }),
+      }),
     ]);
     expect(repository.runtimeEvents.map((event) => event.eventType)).toEqual([
       'job.created',
@@ -1305,6 +1322,7 @@ describe('job API', () => {
       'job.created',
       'job.ready',
       'job.claimed',
+      'job.lease.expired',
       'job.claimed',
     ]);
   });
@@ -1586,6 +1604,24 @@ describe('job API', () => {
         lastHeartbeatAt: '2026-05-15T13:00:30.000Z',
         expiredAt: '2026-05-15T13:02:00.000Z',
       },
+    });
+    expect(reloadedRepository.runtimeEvents.at(-1)).toMatchObject({
+      eventType: 'job.lease.expired',
+      payload: {
+        tenantId,
+        projectId,
+        jobId: claimBody.claim.job.id,
+        attemptId: claimBody.claim.attempt.id,
+        leaseId: claimBody.claim.lease.id,
+        agentId,
+        jobState: 'retrying',
+        expiredAt: '2026-05-15T13:02:00.000Z',
+      },
+    });
+    expect(reloadedRepository.runtimeOutbox.at(-1)).toMatchObject({
+      eventId: reloadedRepository.runtimeEvents.at(-1)?.id,
+      topic: 'helix.runtime.events',
+      status: 'pending',
     });
 
     const reclaimApp = createJobsApp(otherAgentAuth, reloadedRepository, {

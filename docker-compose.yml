@@ -1,12 +1,27 @@
 name: helix
 
+x-helix-image: &helix-image
+  image: helix:local
+  build:
+    context: .
+    dockerfile: Dockerfile
+
+x-helix-environment: &helix-environment
+  HELIX_POSTGRES_HOST: postgres
+  HELIX_POSTGRES_PORT: "5432"
+  HELIX_POSTGRES_DB: ${HELIX_POSTGRES_DB:-helix}
+  HELIX_POSTGRES_USER: ${HELIX_POSTGRES_USER:-helix}
+  HELIX_POSTGRES_PASSWORD: ${HELIX_POSTGRES_PASSWORD:?Set HELIX_POSTGRES_PASSWORD in .env}
+  HELIX_REDPANDA_HOST: redpanda
+  HELIX_REDPANDA_KAFKA_PORT: "9092"
+
 services:
   postgres:
     image: postgres:17-alpine
     environment:
       POSTGRES_DB: ${HELIX_POSTGRES_DB:-helix}
       POSTGRES_USER: ${HELIX_POSTGRES_USER:-helix}
-      POSTGRES_PASSWORD: ${HELIX_POSTGRES_PASSWORD:-helix_dev_password}
+      POSTGRES_PASSWORD: ${HELIX_POSTGRES_PASSWORD:?Set HELIX_POSTGRES_PASSWORD in .env}
     ports:
       - "127.0.0.1:${HELIX_POSTGRES_PORT:-5432}:5432"
     healthcheck:
@@ -44,6 +59,68 @@ services:
       start_period: 10s
     volumes:
       - redpanda-data:/var/lib/redpanda/data
+
+  migrate:
+    <<: *helix-image
+    command: ["node", "apps/control-plane/dist/server/migrate-cli.js"]
+    environment:
+      <<: *helix-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  bootstrap:
+    <<: *helix-image
+    command: ["node", "apps/control-plane/dist/server/bootstrap-cli.js"]
+    environment:
+      <<: *helix-environment
+      HELIX_SESSION_SECRET: ${HELIX_SESSION_SECRET:?Set HELIX_SESSION_SECRET in .env}
+      HELIX_BOOTSTRAP_ADMIN_EMAIL: ${HELIX_BOOTSTRAP_ADMIN_EMAIL:?Set HELIX_BOOTSTRAP_ADMIN_EMAIL in .env}
+      HELIX_BOOTSTRAP_ADMIN_NAME: ${HELIX_BOOTSTRAP_ADMIN_NAME:-Helix Admin}
+      HELIX_BOOTSTRAP_ADMIN_PASSWORD: ${HELIX_BOOTSTRAP_ADMIN_PASSWORD:?Set HELIX_BOOTSTRAP_ADMIN_PASSWORD in .env}
+      HELIX_BOOTSTRAP_TENANT_SLUG: ${HELIX_BOOTSTRAP_TENANT_SLUG:-default}
+      HELIX_BOOTSTRAP_TENANT_NAME: ${HELIX_BOOTSTRAP_TENANT_NAME:-Helix}
+      HELIX_BOOTSTRAP_ORGANIZATION_SLUG: ${HELIX_BOOTSTRAP_ORGANIZATION_SLUG:-default}
+      HELIX_BOOTSTRAP_ORGANIZATION_NAME: ${HELIX_BOOTSTRAP_ORGANIZATION_NAME:-Helix}
+      HELIX_BOOTSTRAP_PROJECT_SLUG: ${HELIX_BOOTSTRAP_PROJECT_SLUG:-default}
+      HELIX_BOOTSTRAP_PROJECT_NAME: ${HELIX_BOOTSTRAP_PROJECT_NAME:-Default}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: "no"
+
+  app:
+    <<: *helix-image
+    init: true
+    environment:
+      <<: *helix-environment
+      PORT: "3000"
+      HELIX_HOST: 0.0.0.0
+      HELIX_ALLOWED_ORIGINS: ${HELIX_ALLOWED_ORIGINS:-}
+      HELIX_COOKIE_SECURE: ${HELIX_COOKIE_SECURE:-false}
+      HELIX_SESSION_SECRET: ${HELIX_SESSION_SECRET:?Set HELIX_SESSION_SECRET in .env}
+      HELIX_TOKEN_SECRET_PEPPER: ${HELIX_TOKEN_SECRET_PEPPER:?Set HELIX_TOKEN_SECRET_PEPPER in .env}
+    ports:
+      - "${HELIX_BIND_ADDRESS:-127.0.0.1}:${HELIX_PORT:-3000}:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/ready').then((response)=>{if(!response.ok)process.exit(1)}).catch(()=>process.exit(1))"
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+    restart: unless-stopped
 
 volumes:
   postgres-data:

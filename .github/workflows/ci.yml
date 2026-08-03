@@ -3,22 +3,137 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   validate:
+    name: Validate source and production artifacts
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
-      - run: corepack enable
-      - run: yarn install --immutable
-      - run: docker compose up -d
-      - run: yarn infra:smoke
-      - run: yarn validate
-      - if: always()
-        run: docker compose down
+      - name: Enable Corepack
+        run: corepack enable
+      - name: Install dependencies
+        run: yarn install --immutable
+      - name: Validate documentation and tooling
+        run: yarn docs:check && yarn tooling:check
+      - name: Type-check workspaces
+        run: yarn check
+      - name: Lint workspaces
+        run: yarn lint
+      - name: Test workspaces
+        run: yarn test
+      - name: Build production artifacts
+        run: |
+          yarn workspace @helix/contracts build
+          yarn workspace @helix/processor-sdk build
+          yarn workspace @helix/producer-sdk build
+          yarn workspace @helix/workflow-sdk build
+          yarn workspace @helix/control-plane build
+
+  postgres:
+    name: Verify PostgreSQL migration and production startup
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NODE_ENV: production
+      HELIX_POSTGRES_HOST: 127.0.0.1
+      HELIX_POSTGRES_PORT: "5432"
+      HELIX_POSTGRES_DB: helix
+      HELIX_POSTGRES_USER: helix
+      HELIX_REDPANDA_HOST: 127.0.0.1
+      HELIX_REDPANDA_KAFKA_PORT: "9092"
+      HELIX_BOOTSTRAP_ADMIN_EMAIL: ci-admin@example.invalid
+      HELIX_BOOTSTRAP_ADMIN_NAME: CI Admin
+      HELIX_BOOTSTRAP_TENANT_NAME: CI Tenant
+      HELIX_BOOTSTRAP_PROJECT_NAME: CI Project
+      HELIX_COOKIE_SECURE: "false"
+      HELIX_ALLOWED_ORIGINS: http://127.0.0.1:3000
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - name: Enable Corepack
+        run: corepack enable
+      - name: Generate ephemeral CI credentials
+        shell: bash
+        run: |
+          database_password="$(openssl rand -hex 32)"
+          session_secret="$(openssl rand -hex 48)"
+          token_secret_pepper="$(openssl rand -hex 48)"
+          bootstrap_admin_password="$(openssl rand -base64 36 | tr -d '\n')"
+
+          for secret in "$database_password" "$session_secret" "$token_secret_pepper" "$bootstrap_admin_password"; do
+            echo "::add-mask::$secret"
+          done
+
+          {
+            echo "HELIX_POSTGRES_PASSWORD=$database_password"
+            echo "HELIX_SESSION_SECRET=$session_secret"
+            echo "HELIX_TOKEN_SECRET_PEPPER=$token_secret_pepper"
+            echo "HELIX_BOOTSTRAP_ADMIN_PASSWORD=$bootstrap_admin_password"
+          } >> "$GITHUB_ENV"
+      - name: Install dependencies
+        run: yarn install --immutable
+      - name: Start PostgreSQL and Redpanda
+        run: docker compose up -d postgres redpanda
+      - name: Verify infrastructure health
+        run: yarn infra:smoke
+      - name: Build production application
+        run: yarn build
+      - name: Apply database migrations
+        run: |
+          output="$(yarn db:migrate:production)"
+          printf '%s\n' "$output"
+          grep -Eq 'db:migrate complete \([1-9][0-9]* applied,' <<<"$output"
+      - name: Verify migrations are idempotent
+        run: |
+          output="$(yarn db:migrate:production)"
+          printf '%s\n' "$output"
+          grep -q 'db:migrate complete (0 applied,' <<<"$output"
+      - name: Bootstrap the first local administrator
+        run: |
+          output="$(yarn auth:bootstrap:production)"
+          printf '%s\n' "$output"
+          grep -q 'Created local Helix admin' <<<"$output"
+      - name: Verify authentication bootstrap is idempotent
+        run: |
+          output="$(yarn auth:bootstrap:production)"
+          printf '%s\n' "$output"
+          grep -q 'already configured' <<<"$output"
+      - name: Smoke-test the production server
+        run: |
+          yarn start >/tmp/helix-production.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+
+          for attempt in {1..30}; do
+            if curl --fail --silent --show-error http://127.0.0.1:3000/health >/dev/null; then
+              curl --fail --silent --show-error http://127.0.0.1:3000/ready >/dev/null
+              curl --fail --silent --show-error http://127.0.0.1:3000/login >/dev/null
+              exit 0
+            fi
+            sleep 1
+          done
+
+          cat /tmp/helix-production.log
+          exit 1
+      - name: Stop infrastructure
+        if: always()
+        run: docker compose down --volumes --remove-orphans

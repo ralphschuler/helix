@@ -78,12 +78,17 @@ export interface WorkflowRepository {
   findRun(input: TenantProjectScope & { readonly workflowId: string; readonly runId: string }): Promise<WorkflowRunRecord | null>;
   listRuns(input: TenantProjectScope & { readonly workflowId: string }): Promise<WorkflowRunRecord[]>;
   findRunByIdempotencyKey(input: TenantProjectScope & { readonly workflowId: string; readonly idempotencyKey: string }): Promise<WorkflowRunRecord | null>;
+  listActiveRuns(input: TenantProjectScope): Promise<WorkflowRunRecord[]>;
   listRunSteps(input: TenantProjectScope & { readonly runId: string }): Promise<WorkflowStepRecord[]>;
   listRunStepDependencies(input: TenantProjectScope & { readonly runId: string }): Promise<WorkflowStepDependencyRecord[]>;
+  findJobStepByJobId(input: TenantProjectScope & { readonly jobId: string }): Promise<WorkflowStepRecord | null>;
+  listTerminalCompletedJobSteps(input: TenantProjectScope & { readonly runId: string }): Promise<WorkflowStepRecord[]>;
+  listTerminalFailedJobSteps(input: TenantProjectScope & { readonly runId: string }): Promise<WorkflowStepRecord[]>;
   updateRunState(input: TenantProjectScope & {
     readonly workflowId: string;
     readonly runId: string;
     readonly state: WorkflowRunRecord['state'];
+    readonly expectedStates?: readonly WorkflowRunRecord['state'][];
     readonly updatedAt: string;
   }): Promise<WorkflowRunRecord | null>;
   updateStep(input: TenantProjectScope & {
@@ -113,6 +118,17 @@ export interface WorkflowJobActivationResult {
 }
 
 export type WorkflowJobActivator = (input: WorkflowJobActivationInput) => Promise<WorkflowJobActivationResult>;
+
+export interface WorkflowRecoveryResult {
+  readonly inspected: number;
+  readonly completed: number;
+  readonly failed: number;
+}
+
+export interface CompleteBoundWorkflowJobResult {
+  readonly matched: boolean;
+  readonly duplicate: boolean;
+}
 
 export interface WorkflowServiceOptions {
   readonly repository: WorkflowRepository;
@@ -322,23 +338,86 @@ export class WorkflowService {
       throw new WorkflowStepJobMismatchError();
     }
 
+    if (step.state === 'completed') {
+      await this.advanceRun(run);
+      return step;
+    }
+
     const nextState = transitionWorkflowStepState(step.state, 'completed');
     const completed = await this.repository.updateStep({
       tenantId: input.tenantId,
       projectId: input.projectId,
       runId: input.runId,
       stepId: input.stepId,
+      expectedState: step.state,
       state: nextState,
       updatedAt: this.now().toISOString(),
     });
 
     if (completed === null) {
+      const refreshedSteps = await this.repository.listRunSteps(input);
+      const refreshedStep = refreshedSteps.find((candidate) => candidate.stepId === input.stepId);
+
+      if (refreshedStep?.state === 'completed') {
+        await this.advanceRun(run);
+        return refreshedStep;
+      }
+
       throw new WorkflowStepNotFoundError();
     }
 
-    await this.activateNewlyReadyJobSteps(run);
+    await this.advanceRun(run);
 
     return completed;
+  }
+
+  /**
+   * Completes only a workflow step that is durably bound to this job id.
+   * Job metadata is intentionally not consulted because producers can set it.
+   */
+  async completeBoundJob(
+    authContext: AuthContext,
+    input: TenantProjectScope & { readonly jobId: string },
+  ): Promise<CompleteBoundWorkflowJobResult> {
+    assertProjectPermission(authContext, input, 'workflows:start');
+
+    const step = await this.repository.findJobStepByJobId(input);
+
+    if (step === null) {
+      return { matched: false, duplicate: false };
+    }
+
+    const duplicate = step.state === 'completed';
+
+    if (duplicate) {
+      const run = await this.repository.findRun({
+        tenantId: step.tenantId,
+        projectId: step.projectId,
+        workflowId: step.workflowId,
+        runId: step.runId,
+      });
+
+      if (run !== null) {
+        await this.advanceRun(run);
+      }
+
+      return { matched: true, duplicate: true };
+    }
+
+    if (step.state !== 'running') {
+      return { matched: true, duplicate: false };
+    }
+
+    await this.completeStep(authContext, {
+      tenantId: step.tenantId,
+      projectId: step.projectId,
+      workflowId: step.workflowId,
+      runId: step.runId,
+      stepId: step.stepId,
+      completedJobId: input.jobId,
+    });
+
+    return { matched: true, duplicate: false };
   }
 
   async deliverSignal(
@@ -373,6 +452,7 @@ export class WorkflowService {
     }
 
     if (step.state === 'completed') {
+      await this.advanceRun(run);
       return { step, duplicate: true };
     }
 
@@ -407,7 +487,7 @@ export class WorkflowService {
       return refreshedStep?.state === 'completed' ? { step: refreshedStep, duplicate: true } : null;
     }
 
-    await this.activateNewlyReadyJobSteps(run);
+    await this.advanceRun(run);
 
     return { step: completed, duplicate: false };
   }
@@ -446,6 +526,7 @@ export class WorkflowService {
     }
 
     if (step.state === 'completed') {
+      await this.advanceRun(run);
       return { step, duplicate: true };
     }
 
@@ -499,7 +580,7 @@ export class WorkflowService {
       occurredAt: new Date(timestamp),
     });
 
-    await this.activateNewlyReadyJobSteps(run);
+    await this.advanceRun(run);
 
     return { step: completed, duplicate: false };
   }
@@ -549,11 +630,31 @@ export class WorkflowService {
       });
 
       if (run !== null) {
-        await this.activateNewlyReadyJobSteps(run);
+        await this.advanceRun(run);
       }
     }
 
     return { completed: completedCount };
+  }
+
+  async recoverActiveRuns(
+    authContext: AuthContext,
+    input: TenantProjectScope,
+  ): Promise<WorkflowRecoveryResult> {
+    assertProjectPermission(authContext, input, 'workflows:start');
+
+    const activeRuns = await this.repository.listActiveRuns(input);
+    let completed = 0;
+    let failed = 0;
+
+    for (const run of activeRuns) {
+      const recovered = await this.advanceRun(run);
+
+      if (recovered?.state === 'completed') completed += 1;
+      if (recovered?.state === 'failed') failed += 1;
+    }
+
+    return { inspected: activeRuns.length, completed, failed };
   }
 
   async pauseRun(
@@ -579,6 +680,7 @@ export class WorkflowService {
       workflowId: input.workflowId,
       runId: input.runId,
       state: 'paused',
+      expectedStates: ['queued', 'running'],
       updatedAt: now.toISOString(),
     });
 
@@ -620,6 +722,7 @@ export class WorkflowService {
           workflowId: input.workflowId,
           runId: input.runId,
           state: 'running',
+          expectedStates: ['paused'],
           updatedAt: this.now().toISOString(),
         })
       : run;
@@ -646,10 +749,10 @@ export class WorkflowService {
       });
     }
 
-    await this.activateInitialReadySteps(resumed);
-    await this.activateNewlyReadyJobSteps(resumed);
+    await this.completeReachedPauseSteps(resumed);
+    const advanced = await this.advanceRun(resumed);
 
-    return resumed;
+    return advanced ?? resumed;
   }
 
   async startRun(
@@ -689,7 +792,7 @@ export class WorkflowService {
         throw new WorkflowRunIdempotencyConflictError();
       }
 
-      await this.activateInitialReadySteps(existing);
+      await this.advanceRun(existing);
       return { run: existing, created: false };
     }
 
@@ -738,7 +841,7 @@ export class WorkflowService {
 
     try {
       const createdRun = await this.repository.createRun({ run, steps, dependencies, events, outbox });
-      await this.activateInitialReadySteps(createdRun);
+      await this.advanceRun(createdRun);
       return { run: createdRun, created: true };
     } catch (error) {
       const existingAfterRace = await this.repository.findRunByIdempotencyKey(input);
@@ -748,7 +851,7 @@ export class WorkflowService {
           throw new WorkflowRunIdempotencyConflictError();
         }
 
-        await this.activateInitialReadySteps(existingAfterRace);
+        await this.advanceRun(existingAfterRace);
         return { run: existingAfterRace, created: false };
       }
 
@@ -756,137 +859,211 @@ export class WorkflowService {
     }
   }
 
-  private async activateInitialReadySteps(run: WorkflowRunRecord): Promise<void> {
-    const currentRun = await this.repository.findRun({
-      tenantId: run.tenantId,
-      projectId: run.projectId,
-      workflowId: run.workflowId,
-      runId: run.id,
-    });
+  private async completeReachedPauseSteps(run: WorkflowRunRecord): Promise<void> {
+    const scope = { tenantId: run.tenantId, projectId: run.projectId, runId: run.id };
+    const steps = await this.repository.listRunSteps(scope);
 
-    if (currentRun === null || currentRun.state === 'paused' || isTerminalWorkflowRunState(currentRun.state)) {
-      return;
-    }
-
-    const steps = await this.repository.listRunSteps({
-      tenantId: run.tenantId,
-      projectId: run.projectId,
-      runId: run.id,
-    });
-
-    for (const step of steps.filter((candidate) => candidate.type === 'job' && candidate.state === 'running')) {
-      await this.activateJobStep(run, step);
+    for (const step of steps.filter(
+      (candidate) => candidate.type === 'pause' && candidate.state === 'running',
+    )) {
+      await this.repository.updateStep({
+        ...scope,
+        stepId: step.stepId,
+        expectedState: 'running',
+        state: transitionWorkflowStepState(step.state, 'completed'),
+        updatedAt: this.now().toISOString(),
+      });
     }
   }
 
-  private async activateNewlyReadyJobSteps(run: WorkflowRunRecord): Promise<void> {
-    const currentRun = await this.repository.findRun({
+  private async advanceRun(run: WorkflowRunRecord): Promise<WorkflowRunRecord | null> {
+    const runScope = {
       tenantId: run.tenantId,
       projectId: run.projectId,
       workflowId: run.workflowId,
       runId: run.id,
-    });
+    };
+    const stepScope = { tenantId: run.tenantId, projectId: run.projectId, runId: run.id };
+    let currentRun = await this.repository.findRun(runScope);
 
     if (currentRun === null || currentRun.state === 'paused' || isTerminalWorkflowRunState(currentRun.state)) {
-      return;
+      return currentRun;
     }
 
-    const scope = { tenantId: run.tenantId, projectId: run.projectId, runId: run.id };
-    const dependencies = await this.repository.listRunStepDependencies(scope);
-    let steps = await this.repository.listRunSteps(scope);
+    const terminalCompletedJobSteps = await this.repository.listTerminalCompletedJobSteps(stepScope);
+
+    for (const step of terminalCompletedJobSteps) {
+      await this.repository.updateStep({
+        ...stepScope,
+        stepId: step.stepId,
+        expectedState: step.state,
+        state: transitionWorkflowStepState(step.state, 'completed'),
+        updatedAt: this.now().toISOString(),
+      });
+    }
+
+    const terminalFailedJobSteps = await this.repository.listTerminalFailedJobSteps(stepScope);
+
+    for (const step of terminalFailedJobSteps) {
+      await this.repository.updateStep({
+        ...stepScope,
+        stepId: step.stepId,
+        expectedState: step.state,
+        state: transitionWorkflowStepState(step.state, 'failed'),
+        updatedAt: this.now().toISOString(),
+      });
+    }
+
+    let steps = await this.repository.listRunSteps(stepScope);
+
+    if (steps.some((step) => step.state === 'failed')) {
+      return this.finishRun(currentRun, 'failed');
+    }
+
+    const dependencies = await this.repository.listRunStepDependencies(stepScope);
     let progressed = true;
 
     while (progressed) {
       progressed = false;
-      const completedStepIds = new Set(steps
-        .filter((step) => step.state === 'completed')
-        .map((step) => step.stepId));
+      currentRun = await this.repository.findRun(runScope);
+
+      if (currentRun === null || currentRun.state === 'paused' || isTerminalWorkflowRunState(currentRun.state)) {
+        return currentRun;
+      }
+
+      steps = await this.repository.listRunSteps(stepScope);
+
+      for (const step of steps.filter(
+        (candidate) => candidate.type === 'job' && candidate.state === 'running',
+      )) {
+        await this.activateJobStep(currentRun, step);
+      }
+
+      const reachedPause = steps.find(
+        (step) => step.type === 'pause' && step.state === 'running',
+      );
+
+      if (reachedPause !== undefined) {
+        const paused = await this.repository.updateRunState({
+          ...runScope,
+          state: 'paused',
+          expectedStates: ['queued', 'running'],
+          updatedAt: this.now().toISOString(),
+        });
+
+        return paused ?? this.repository.findRun(runScope);
+      }
+
+      for (const step of steps.filter(
+        (candidate) =>
+          (candidate.type === 'join' || candidate.type === 'completion') &&
+          candidate.state === 'running',
+      )) {
+        const completed = await this.repository.updateStep({
+          ...stepScope,
+          stepId: step.stepId,
+          expectedState: 'running',
+          state: transitionWorkflowStepState(step.state, 'completed'),
+          updatedAt: this.now().toISOString(),
+        });
+        progressed = completed !== null || progressed;
+      }
+
+      if (progressed) {
+        continue;
+      }
+
+      const completedStepIds = new Set(
+        steps.filter((step) => step.state === 'completed').map((step) => step.stepId),
+      );
 
       for (const step of steps.filter((candidate) => candidate.state === 'pending')) {
-        const incoming = dependencies.filter((dependency) => dependency.toStepId === step.stepId);
-        const isReady = incoming.length > 0 && incoming.every((dependency) => completedStepIds.has(dependency.fromStepId));
+        const incoming = dependencies.filter(
+          (dependency) => dependency.toStepId === step.stepId,
+        );
 
-        if (!isReady) {
+        if (!incoming.every((dependency) => completedStepIds.has(dependency.fromStepId))) {
           continue;
         }
 
-        if (step.type === 'timer') {
-          const waiting = await this.repository.updateStep({
-            tenantId: run.tenantId,
-            projectId: run.projectId,
-            runId: run.id,
-            stepId: step.stepId,
-            state: transitionWorkflowStepState(step.state, 'waiting_for_timer'),
-            updatedAt: this.now().toISOString(),
-          });
+        const activated = await this.activateReadyStep(currentRun, step);
 
-          if (waiting !== null) {
-            steps = await this.repository.listRunSteps(scope);
-            progressed = true;
-          }
+        if (activated === null) {
+          continue;
         }
 
-        if (step.type === 'wait_signal' || step.type === 'approval') {
-          const waiting = await this.repository.updateStep({
-            tenantId: run.tenantId,
-            projectId: run.projectId,
-            runId: run.id,
-            stepId: step.stepId,
-            state: transitionWorkflowStepState(step.state, step.type === 'approval' ? 'waiting_for_approval' : 'waiting_for_signal'),
+        progressed = true;
+
+        if (activated.type === 'pause') {
+          const paused = await this.repository.updateRunState({
+            ...runScope,
+            state: 'paused',
+            expectedStates: ['queued', 'running'],
             updatedAt: this.now().toISOString(),
           });
 
-          if (waiting !== null) {
-            steps = await this.repository.listRunSteps(scope);
-            progressed = true;
-          }
-        }
-
-        if (step.type === 'job') {
-          const running = await this.repository.updateStep({
-            tenantId: run.tenantId,
-            projectId: run.projectId,
-            runId: run.id,
-            stepId: step.stepId,
-            state: transitionWorkflowStepState(step.state, 'running'),
-            updatedAt: this.now().toISOString(),
-          });
-
-          if (running !== null) {
-            await this.activateJobStep(run, running);
-            steps = await this.repository.listRunSteps(scope);
-            progressed = true;
-          }
-        }
-
-        if (step.type === 'join') {
-          const running = await this.repository.updateStep({
-            tenantId: run.tenantId,
-            projectId: run.projectId,
-            runId: run.id,
-            stepId: step.stepId,
-            state: transitionWorkflowStepState(step.state, 'running'),
-            updatedAt: this.now().toISOString(),
-          });
-
-          if (running !== null) {
-            const completed = await this.repository.updateStep({
-              tenantId: run.tenantId,
-              projectId: run.projectId,
-              runId: run.id,
-              stepId: step.stepId,
-              state: transitionWorkflowStepState(running.state, 'completed'),
-              updatedAt: this.now().toISOString(),
-            });
-
-            if (completed !== null) {
-              steps = await this.repository.listRunSteps(scope);
-              progressed = true;
-            }
-          }
+          return paused ?? this.repository.findRun(runScope);
         }
       }
     }
+
+    steps = await this.repository.listRunSteps(stepScope);
+
+    if (steps.some((step) => step.state === 'failed')) {
+      return this.finishRun(currentRun, 'failed');
+    }
+
+    if (steps.every((step) => step.state === 'completed')) {
+      return this.finishRun(currentRun, 'completed');
+    }
+
+    return this.repository.findRun(runScope);
+  }
+
+  private async activateReadyStep(
+    run: WorkflowRunRecord,
+    step: WorkflowStepRecord,
+  ): Promise<WorkflowStepRecord | null> {
+    const nextState = getReadyStepState(step.type);
+    const activated = await this.repository.updateStep({
+      tenantId: run.tenantId,
+      projectId: run.projectId,
+      runId: run.id,
+      stepId: step.stepId,
+      expectedState: 'pending',
+      state: transitionWorkflowStepState(step.state, nextState),
+      updatedAt: this.now().toISOString(),
+    });
+
+    if (activated === null) {
+      return null;
+    }
+
+    if (activated.type === 'job') {
+      await this.activateJobStep(run, activated);
+    }
+
+    return activated;
+  }
+
+  private async finishRun(
+    run: WorkflowRunRecord,
+    state: 'completed' | 'failed',
+  ): Promise<WorkflowRunRecord | null> {
+    const scope = {
+      tenantId: run.tenantId,
+      projectId: run.projectId,
+      workflowId: run.workflowId,
+      runId: run.id,
+    };
+    const finished = await this.repository.updateRunState({
+      ...scope,
+      state,
+      expectedStates: ['queued', 'running'],
+      updatedAt: this.now().toISOString(),
+    });
+
+    return finished ?? this.repository.findRun(scope);
   }
 
   private async activateJobStep(run: WorkflowRunRecord, step: WorkflowStepRecord): Promise<void> {
@@ -912,6 +1089,7 @@ export class WorkflowService {
       projectId: run.projectId,
       runId: run.id,
       stepId: step.stepId,
+      expectedState: 'running',
       jobId: result.job.id,
       updatedAt: this.now().toISOString(),
     });
@@ -979,6 +1157,8 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   readonly runtimeEvents: RuntimeEventRecord[] = [];
   readonly runtimeOutbox: RuntimeOutboxRecord[] = [];
   readonly checkpoints: WorkflowCheckpointRecord[] = [];
+  readonly terminalCompletedJobIds = new Set<string>();
+  readonly terminalFailedJobIds = new Set<string>();
 
   async createWorkflow(input: WorkflowRepositoryCreateInput): Promise<WorkflowDefinitionRecord> {
     this.workflows.push(cloneWorkflow(input.workflow));
@@ -1092,6 +1272,17 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return run === undefined ? null : cloneRun(run);
   }
 
+  async listActiveRuns(input: TenantProjectScope): Promise<WorkflowRunRecord[]> {
+    return this.runs
+      .filter(
+        (run) =>
+          run.tenantId === input.tenantId &&
+          run.projectId === input.projectId &&
+          (run.state === 'queued' || run.state === 'running'),
+      )
+      .map(cloneRun);
+  }
+
   async listRunSteps(input: TenantProjectScope & { readonly runId: string }): Promise<WorkflowStepRecord[]> {
     return this.steps
       .filter(
@@ -1114,10 +1305,59 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       .map(cloneStepDependency);
   }
 
+  async findJobStepByJobId(
+    input: TenantProjectScope & { readonly jobId: string },
+  ): Promise<WorkflowStepRecord | null> {
+    const step = this.steps.find(
+      (candidate) =>
+        candidate.tenantId === input.tenantId &&
+        candidate.projectId === input.projectId &&
+        candidate.type === 'job' &&
+        candidate.jobId === input.jobId,
+    );
+
+    return step === undefined ? null : cloneStep(step);
+  }
+
+  async listTerminalCompletedJobSteps(
+    input: TenantProjectScope & { readonly runId: string },
+  ): Promise<WorkflowStepRecord[]> {
+    return this.steps
+      .filter(
+        (step) =>
+          step.tenantId === input.tenantId &&
+          step.projectId === input.projectId &&
+          step.runId === input.runId &&
+          step.type === 'job' &&
+          step.state === 'running' &&
+          step.jobId !== null &&
+          this.terminalCompletedJobIds.has(step.jobId),
+      )
+      .map(cloneStep);
+  }
+
+  async listTerminalFailedJobSteps(
+    input: TenantProjectScope & { readonly runId: string },
+  ): Promise<WorkflowStepRecord[]> {
+    return this.steps
+      .filter(
+        (step) =>
+          step.tenantId === input.tenantId &&
+          step.projectId === input.projectId &&
+          step.runId === input.runId &&
+          step.type === 'job' &&
+          step.state === 'running' &&
+          step.jobId !== null &&
+          this.terminalFailedJobIds.has(step.jobId),
+      )
+      .map(cloneStep);
+  }
+
   async updateRunState(input: TenantProjectScope & {
     readonly workflowId: string;
     readonly runId: string;
     readonly state: WorkflowRunRecord['state'];
+    readonly expectedStates?: readonly WorkflowRunRecord['state'][];
     readonly updatedAt: string;
   }): Promise<WorkflowRunRecord | null> {
     const index = this.runs.findIndex(
@@ -1134,7 +1374,10 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
 
     const current = this.runs[index];
 
-    if (current === undefined) {
+    if (
+      current === undefined ||
+      (input.expectedStates !== undefined && !input.expectedStates.includes(current.state))
+    ) {
       return null;
     }
 
@@ -1323,6 +1566,19 @@ export class KyselyWorkflowRepository implements WorkflowRepository {
     return row === undefined ? null : toWorkflowRunRecord(row);
   }
 
+  async listActiveRuns(input: TenantProjectScope): Promise<WorkflowRunRecord[]> {
+    const rows = await this.db
+      .selectFrom('workflow_runs')
+      .selectAll()
+      .where('tenant_id', '=', input.tenantId)
+      .where('project_id', '=', input.projectId)
+      .where('state', 'in', ['queued', 'running'])
+      .orderBy('created_at', 'asc')
+      .execute();
+
+    return rows.map(toWorkflowRunRecord);
+  }
+
   async listRuns(input: TenantProjectScope & { readonly workflowId: string }): Promise<WorkflowRunRecord[]> {
     const rows = await this.db
       .selectFrom('workflow_runs')
@@ -1373,19 +1629,89 @@ export class KyselyWorkflowRepository implements WorkflowRepository {
     return rows.map(toWorkflowStepDependencyRecord);
   }
 
+  async findJobStepByJobId(
+    input: TenantProjectScope & { readonly jobId: string },
+  ): Promise<WorkflowStepRecord | null> {
+    const row = await this.db
+      .selectFrom('workflow_steps')
+      .selectAll()
+      .where('tenant_id', '=', input.tenantId)
+      .where('project_id', '=', input.projectId)
+      .where('type', '=', 'job')
+      .where('job_id', '=', input.jobId)
+      .executeTakeFirst();
+
+    return row === undefined ? null : toWorkflowStepRecord(row);
+  }
+
+  async listTerminalCompletedJobSteps(
+    input: TenantProjectScope & { readonly runId: string },
+  ): Promise<WorkflowStepRecord[]> {
+    const rows = await this.db
+      .selectFrom('workflow_steps as step')
+      .innerJoin('jobs as job', (join) =>
+        join
+          .onRef('job.tenant_id', '=', 'step.tenant_id')
+          .onRef('job.project_id', '=', 'step.project_id')
+          .onRef('job.id', '=', 'step.job_id'),
+      )
+      .selectAll('step')
+      .where('step.tenant_id', '=', input.tenantId)
+      .where('step.project_id', '=', input.projectId)
+      .where('step.run_id', '=', input.runId)
+      .where('step.type', '=', 'job')
+      .where('step.state', '=', 'running')
+      .where('job.state', '=', 'completed')
+      .orderBy('step.created_at', 'asc')
+      .execute();
+
+    return rows.map(toWorkflowStepRecord);
+  }
+
+  async listTerminalFailedJobSteps(
+    input: TenantProjectScope & { readonly runId: string },
+  ): Promise<WorkflowStepRecord[]> {
+    const rows = await this.db
+      .selectFrom('workflow_steps as step')
+      .innerJoin('jobs as job', (join) =>
+        join
+          .onRef('job.tenant_id', '=', 'step.tenant_id')
+          .onRef('job.project_id', '=', 'step.project_id')
+          .onRef('job.id', '=', 'step.job_id'),
+      )
+      .selectAll('step')
+      .where('step.tenant_id', '=', input.tenantId)
+      .where('step.project_id', '=', input.projectId)
+      .where('step.run_id', '=', input.runId)
+      .where('step.type', '=', 'job')
+      .where('step.state', '=', 'running')
+      .where('job.state', 'in', ['failed', 'dead_lettered'])
+      .orderBy('step.created_at', 'asc')
+      .execute();
+
+    return rows.map(toWorkflowStepRecord);
+  }
+
   async updateRunState(input: TenantProjectScope & {
     readonly workflowId: string;
     readonly runId: string;
     readonly state: WorkflowRunRecord['state'];
+    readonly expectedStates?: readonly WorkflowRunRecord['state'][];
     readonly updatedAt: string;
   }): Promise<WorkflowRunRecord | null> {
-    const row = await this.db
+    let query = this.db
       .updateTable('workflow_runs')
       .set({ state: input.state, updated_at: input.updatedAt })
       .where('tenant_id', '=', input.tenantId)
       .where('project_id', '=', input.projectId)
       .where('workflow_id', '=', input.workflowId)
-      .where('id', '=', input.runId)
+      .where('id', '=', input.runId);
+
+    if (input.expectedStates !== undefined) {
+      query = query.where('state', 'in', [...input.expectedStates]);
+    }
+
+    const row = await query
       .returningAll()
       .executeTakeFirst();
 
@@ -1539,7 +1865,7 @@ function findInitialReadyStepIds(graph: ParsedWorkflowGraph): ReadonlySet<string
   const blockedStepIds = new Set(graph.edges.map((edge) => edge.to));
   return new Set(
     graph.nodes
-      .filter((node) => (node.type === 'job' || node.type === 'wait_signal' || node.type === 'timer') && !blockedStepIds.has(node.id))
+      .filter((node) => !blockedStepIds.has(node.id))
       .map((node) => node.id),
   );
 }
