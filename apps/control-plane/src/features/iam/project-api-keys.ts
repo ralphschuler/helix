@@ -104,7 +104,7 @@ export class KyselyProjectApiKeyRepository implements ProjectApiKeyRepository {
         name: record.name,
         key_prefix: record.keyPrefix,
         secret_hash_sha256: record.secretHashSha256,
-        permissions_json: record.permissions,
+        permissions_json: JSON.stringify(record.permissions),
         created_by_type: record.createdByType,
         created_by_id: record.createdById,
         revoked_at: record.revokedAt,

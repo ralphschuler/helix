@@ -595,7 +595,7 @@ async function insertMembership(
     user_id: membership.userId,
     tenant_id: membership.tenantId,
     project_id: membership.projectId,
-    permissions_json: membership.permissions,
+    permissions_json: JSON.stringify(membership.permissions),
     is_default: membership.isDefault,
     disabled_at: membership.disabledAt,
     created_at: membership.createdAt,

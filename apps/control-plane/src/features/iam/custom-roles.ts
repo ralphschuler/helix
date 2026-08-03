@@ -280,7 +280,7 @@ export class KyselyCustomRoleRepository implements CustomRoleRepository {
         tenant_id: record.tenantId,
         slug: record.slug,
         name: record.name,
-        permissions_json: record.permissions,
+        permissions_json: JSON.stringify(record.permissions),
         disabled_at: record.disabledAt,
         created_at: record.createdAt,
         updated_at: record.updatedAt,
@@ -327,7 +327,7 @@ export class KyselyCustomRoleRepository implements CustomRoleRepository {
       .updateTable('custom_roles')
       .set({
         name: record.name,
-        permissions_json: record.permissions,
+        permissions_json: JSON.stringify(record.permissions),
         disabled_at: record.disabledAt,
         updated_at: record.updatedAt,
       })

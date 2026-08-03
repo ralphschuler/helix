@@ -9,9 +9,10 @@ import {
   type QueryResult,
 } from 'kysely';
 import { describe, expect, it } from 'vitest';
-import type { ScheduleRecord } from '@helix/contracts';
+import type { ProcessorRegistryRecord, ScheduleRecord } from '@helix/contracts';
 
 import type { HelixDatabase } from './db/schema.js';
+import { KyselyAgentRepository } from './features/agents/agent-auth.js';
 import {
   KyselyLocalAuthRepository,
   LocalAuthBootstrapScopeMismatchError,
@@ -21,7 +22,9 @@ import {
   KyselyCustomRoleRepository,
   type CustomRoleRecord,
 } from './features/iam/custom-roles.js';
+import { KyselyProjectApiKeyRepository } from './features/iam/project-api-keys.js';
 import { KyselySecurityAuditSink } from './features/iam/security-audit.js';
+import { KyselyProcessorRegistryRepository } from './features/processors/processor-registry.js';
 import {
   KyselyRuntimeEventStoreProjection,
   RuntimeEventCursorExpiredError,
@@ -61,6 +64,12 @@ describe('Kysely durable adapters', () => {
     expect(driver.queries.some((query) => query.sql.startsWith('insert into "organizations"'))).toBe(false);
     expect(driver.queries.some((query) => query.sql.startsWith('insert into "projects"'))).toBe(false);
     expect(driver.queries.some((query) => query.sql.startsWith('insert into "local_users"'))).toBe(true);
+    expectSerializedJsonArrayParameter(
+      driver.queries.find((query) =>
+        query.sql.startsWith('insert into "user_project_memberships"'),
+      ),
+      input.membership.permissions,
+    );
     await db.destroy();
   });
 
@@ -364,8 +373,117 @@ describe('Kysely durable adapters', () => {
     expect(driver.queries[1]?.parameters).toEqual([tenantId, role.slug]);
     expect(driver.queries[2]?.sql).toContain('order by "slug" asc');
     expect(driver.queries[3]?.sql).toContain('where "tenant_id" = $5 and "id" = $6');
+    expectSerializedJsonArrayParameter(driver.queries[0], role.permissions);
+    expectSerializedJsonArrayParameter(driver.queries[3], role.permissions);
     expect(driver.queries[4]?.parameters).toContain('local-user-1');
     expect(driver.queries[4]?.parameters).toContain('schedule.disabled');
+    await db.destroy();
+  });
+
+  it('serializes direct JSON array columns before passing them to PostgreSQL', async () => {
+    const createdAt = new Date('2026-05-16T10:00:00.000Z');
+    const processor: ProcessorRegistryRecord = {
+      id: '01890f42-98c4-7cc3-aa5e-0c567f1d4b20',
+      tenantId,
+      projectId,
+      agentId: '01890f42-98c4-7cc3-aa5e-0c567f1d4b21',
+      capabilities: [{ name: 'thumbnail', version: '1.2.0' }],
+      hardware: { gpu: false, memoryMb: 4096 },
+      region: 'eu-central-1',
+      labels: { pool: 'default' },
+      tags: ['image', 'cpu'],
+      routingExplanation: {
+        eligible: true,
+        reasons: ['capability matched'],
+        matchedCapabilities: ['thumbnail'],
+        rejectedConstraints: [],
+        metadata: {},
+      },
+      lastHeartbeatAt: createdAt.toISOString(),
+      healthStatus: 'healthy',
+      createdAt: createdAt.toISOString(),
+      updatedAt: createdAt.toISOString(),
+    };
+    const processorRow = {
+      id: processor.id,
+      tenant_id: tenantId,
+      project_id: projectId,
+      agent_id: processor.agentId,
+      capabilities_json: { items: processor.capabilities },
+      hardware_json: processor.hardware,
+      region: processor.region,
+      labels_json: processor.labels,
+      tags_json: processor.tags,
+      routing_explanation_json: processor.routingExplanation,
+      last_heartbeat_at: createdAt,
+      health_status: processor.healthStatus,
+      created_at: createdAt,
+      updated_at: createdAt,
+    };
+    const { db, driver } = createRecordingDatabase([
+      [],
+      [],
+      [],
+      [processorRow],
+      [processorRow],
+    ]);
+
+    await new KyselyProjectApiKeyRepository(db).insert({
+      id: '01890f42-98c4-7cc3-aa5e-0c567f1d4b22',
+      tenantId,
+      projectId,
+      name: 'CI producer',
+      keyPrefix: 'helix_pk_ci',
+      secretHashSha256: 'v1$hash',
+      permissions: ['jobs:read'],
+      createdByType: 'user',
+      createdById: 'local-user-1',
+      revokedAt: null,
+      revokedByType: null,
+      revokedById: null,
+      createdAt,
+      updatedAt: createdAt,
+    });
+
+    const agents = new KyselyAgentRepository(db);
+    await agents.insertAgent({
+      id: processor.agentId,
+      tenantId,
+      projectId,
+      name: 'CI processor',
+      credentialPrefix: 'helix_agent_ci',
+      credentialHashSha256: 'v1$hash',
+      permissions: ['agents:register'],
+      createdByType: 'user',
+      createdById: 'local-user-1',
+      revokedAt: null,
+      revokedByType: null,
+      revokedById: null,
+      createdAt,
+      updatedAt: createdAt,
+    });
+    await agents.insertAgentToken({
+      id: '01890f42-98c4-7cc3-aa5e-0c567f1d4b23',
+      tenantId,
+      projectId,
+      agentId: processor.agentId,
+      tokenPrefix: 'helix_at_ci',
+      tokenHashSha256: 'v1$hash',
+      permissions: ['agents:claim'],
+      expiresAt: new Date('2026-05-16T10:15:00.000Z'),
+      revokedAt: null,
+      createdAt,
+    });
+
+    const processors = new KyselyProcessorRegistryRepository(db);
+    await processors.upsertProcessor(processor);
+    await processors.recordHeartbeat({ processor, events: [], outbox: [] });
+
+    expectSerializedJsonArrayParameter(driver.queries[0], ['jobs:read']);
+    expectSerializedJsonArrayParameter(driver.queries[1], ['agents:register']);
+    expectSerializedJsonArrayParameter(driver.queries[2], ['agents:claim']);
+    expectSerializedJsonArrayParameter(driver.queries[3], processor.tags, 2);
+    expectSerializedJsonArrayParameter(driver.queries[4], processor.tags, 2);
     await db.destroy();
   });
 
@@ -636,4 +754,19 @@ function createRecordingDatabase(results: readonly (readonly unknown[])[]) {
   });
 
   return { db, driver };
+}
+
+function expectSerializedJsonArrayParameter(
+  query: CompiledQuery | undefined,
+  value: readonly unknown[],
+  expectedOccurrences = 1,
+): void {
+  expect(query).toBeDefined();
+  const parameters = query?.parameters ?? [];
+  const serialized = JSON.stringify(value);
+
+  expect(parameters.filter((parameter) => parameter === serialized)).toHaveLength(
+    expectedOccurrences,
+  );
+  expect(parameters.some((parameter) => Array.isArray(parameter))).toBe(false);
 }

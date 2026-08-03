@@ -74,11 +74,20 @@ jobs:
       - name: Generate ephemeral CI credentials
         shell: bash
         run: |
+          database_password="$(openssl rand -hex 32)"
+          session_secret="$(openssl rand -hex 48)"
+          token_secret_pepper="$(openssl rand -hex 48)"
+          bootstrap_admin_password="$(openssl rand -base64 36 | tr -d '\n')"
+
+          for secret in "$database_password" "$session_secret" "$token_secret_pepper" "$bootstrap_admin_password"; do
+            echo "::add-mask::$secret"
+          done
+
           {
-            echo "HELIX_POSTGRES_PASSWORD=$(openssl rand -hex 32)"
-            echo "HELIX_SESSION_SECRET=$(openssl rand -hex 48)"
-            echo "HELIX_TOKEN_SECRET_PEPPER=$(openssl rand -hex 48)"
-            echo "HELIX_BOOTSTRAP_ADMIN_PASSWORD=$(openssl rand -base64 36 | tr -d '\n')"
+            echo "HELIX_POSTGRES_PASSWORD=$database_password"
+            echo "HELIX_SESSION_SECRET=$session_secret"
+            echo "HELIX_TOKEN_SECRET_PEPPER=$token_secret_pepper"
+            echo "HELIX_BOOTSTRAP_ADMIN_PASSWORD=$bootstrap_admin_password"
           } >> "$GITHUB_ENV"
       - name: Install dependencies
         run: yarn install --immutable
