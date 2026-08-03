@@ -1,6 +1,6 @@
 # @helix/broker
 
-Broker, job, attempt, lease, and routing service shell.
+Reusable broker state, lease, and routing policies. The default self-hosted deployment runs the persistent lease-expiry and outbox workers inside the control-plane process as described by ADR 0009.
 
 Current foundation:
 
@@ -26,7 +26,7 @@ yarn workspace @helix/control-plane test -- jobs.test.ts
 yarn workspace @helix/control-plane test -- src/db/migrations.test.ts src/db/job-attempt-lease-schema.test.ts
 ```
 
-Host the loop from the service process that owns a `JobService`/repository instance:
+Alternative split-process deployments can host the library loop from the process that owns a `JobService`/repository instance:
 
 ```ts
 await runBrokerServiceLoop({

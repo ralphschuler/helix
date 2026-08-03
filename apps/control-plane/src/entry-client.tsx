@@ -2,6 +2,7 @@ import { QueryClient } from '@tanstack/react-query';
 import type { DehydratedState } from '@tanstack/react-query';
 import { hydrateRoot, type Root } from 'react-dom/client';
 
+import './styles.css';
 import { AdminApp } from './admin/App.js';
 import { createAdminRouter } from './admin/router.js';
 import { CustomerApp } from './customer/App.js';

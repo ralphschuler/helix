@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { uuidV7Schema } from './ids.js';
+import type { CatalogPermission } from './iam.js';
 import { tenantProjectScopeSchema } from './scope.js';
 
 const isoTimestampSchema = z.string().datetime({ offset: true });
@@ -14,6 +15,11 @@ const labelKeySchema = z
   .regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,62}$/u, 'Expected a non-empty label key');
 const labelValueSchema = z.string().max(256);
 const metadataSchema = z.record(z.string(), z.unknown());
+
+export const processorAgentPermissions = [
+  'agents:register',
+  'agents:claim',
+] as const satisfies readonly CatalogPermission[];
 
 export const processorHealthStatusSchema = z.enum(['healthy', 'degraded', 'unhealthy']);
 

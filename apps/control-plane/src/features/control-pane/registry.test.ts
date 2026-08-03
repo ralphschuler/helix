@@ -80,4 +80,36 @@ describe('control pane registry', () => {
       }
     }
   });
+
+  it('exposes audited project-key and processor-agent credential actions as ready', () => {
+    const apiKeys = controlPaneSections.find((section) => section.id === 'api-keys');
+    const processors = controlPaneSections.find((section) => section.id === 'processors');
+
+    expect(apiKeys).toMatchObject({
+      enabled: true,
+      readiness: 'ready',
+      requiredPermissions: ['project_api_keys:read'],
+    });
+    expect(apiKeys?.actions.map((action) => ({
+      id: action.id,
+      permissions: action.requiredPermissions,
+      readiness: action.readiness,
+    }))).toEqual([
+      { id: 'view-api-keys', permissions: ['project_api_keys:read'], readiness: 'ready' },
+      { id: 'create-api-key', permissions: ['project_api_keys:create'], readiness: 'ready' },
+      { id: 'revoke-api-key', permissions: ['project_api_keys:revoke'], readiness: 'ready' },
+    ]);
+    expect(processors?.actions).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        id: 'register-processor-agent',
+        requiredPermissions: ['agents:register'],
+        enabled: true,
+      }),
+      expect.objectContaining({
+        id: 'revoke-processor-agent',
+        requiredPermissions: ['agents:revoke'],
+        enabled: true,
+      }),
+    ]));
+  });
 });

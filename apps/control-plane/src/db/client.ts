@@ -7,6 +7,7 @@ import type { HelixDatabase } from './schema.ts';
 const DEFAULT_POSTGRES_PORT = 5432;
 
 export interface PostgresEnv {
+  NODE_ENV?: string | undefined;
   HELIX_DATABASE_URL?: string | undefined;
   HELIX_POSTGRES_HOST?: string | undefined;
   HELIX_POSTGRES_PORT?: string | undefined;
@@ -16,6 +17,8 @@ export interface PostgresEnv {
 }
 
 export function createPostgresPoolConfig(env: PostgresEnv = process.env): PoolConfig {
+  assertProductionDatabaseConfiguration(env);
+
   if (env.HELIX_DATABASE_URL) {
     return {
       application_name: 'helix-control-plane',
@@ -31,6 +34,25 @@ export function createPostgresPoolConfig(env: PostgresEnv = process.env): PoolCo
     user: env.HELIX_POSTGRES_USER ?? 'helix',
     password: env.HELIX_POSTGRES_PASSWORD ?? 'helix_dev_password',
   };
+}
+
+export function assertProductionDatabaseConfiguration(env: PostgresEnv): void {
+  if (env.NODE_ENV !== 'production' || env.HELIX_DATABASE_URL?.trim()) {
+    return;
+  }
+
+  const password = env.HELIX_POSTGRES_PASSWORD;
+
+  if (
+    password === undefined ||
+    password.length === 0 ||
+    password === 'helix_dev_password' ||
+    password.startsWith('replace-with-')
+  ) {
+    throw new Error(
+      'HELIX_POSTGRES_PASSWORD must be set to a non-placeholder value in production.',
+    );
+  }
 }
 
 export function createPostgresPool(config: PoolConfig = createPostgresPoolConfig()): PgPool {

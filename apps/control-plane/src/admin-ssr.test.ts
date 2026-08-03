@@ -23,6 +23,17 @@ const requiredAdminSections = [
   { path: '/admin/health', label: 'Health', heading: 'Health' },
 ] as const;
 
+const requiredCustomerSections = [
+  { path: '/jobs', heading: 'Jobs' },
+  { path: '/workflows', heading: 'Workflows' },
+  { path: '/processors', heading: 'Processors' },
+  { path: '/schedules', heading: 'Schedules' },
+  { path: '/streams', heading: 'Streams' },
+  { path: '/api-keys', heading: 'API Keys' },
+  { path: '/billing', heading: 'Billing' },
+  { path: '/settings', heading: 'Project Settings' },
+] as const;
+
 const dangerousControlLabels = [
   'Replay workflow from checkpoint',
   'Mutate DLQ entry',
@@ -40,7 +51,7 @@ describe('customer workspace SSR route', () => {
           customer: {
             ...defaultMockAuthContext,
             sessionId: 'customer',
-            permissions: ['jobs:read', 'workflows:read'],
+            permissions: ['project:read', 'jobs:read', 'workflows:read'],
           },
         },
       }),
@@ -53,6 +64,14 @@ describe('customer workspace SSR route', () => {
 
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toContain('text/html');
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(response.headers.get('x-frame-options')).toBe('DENY');
+    const documentNonce = response.headers
+      .get('content-security-policy')
+      ?.match(/'nonce-([^']+)'/u)?.[1];
+    expect(documentNonce).toBeTruthy();
+    expect(html).toContain(`nonce="${documentNonce ?? ''}"`);
     expect(html).toContain('Helix Control Plane');
     expect(html).toContain('Customer workspace ready');
     expect(html).toContain(defaultMockAuthContext.tenantId);
@@ -60,12 +79,61 @@ describe('customer workspace SSR route', () => {
     for (const label of ['Jobs', 'Workflows', 'Processors', 'Schedules', 'Streams', 'API Keys', 'Billing', 'Project Settings']) {
       expect(html).toContain(label);
     }
-    expect(html).toContain('Disabled until API key create/revoke flows include scoped permissions, redaction, and audit events.');
+    expect(html).toContain('Create, inspect, and revoke scoped project API keys.');
     expect(html).toContain('Admin/operator controls remain behind /admin.');
+    expect(html).toContain('Sign out');
     for (const adminOnlyLabel of ['Tenants', 'Replay/DLQ', 'Quotas', 'Storage', 'Health']) {
       expect(html).not.toContain(adminOnlyLabel);
     }
   });
+
+  it.each(requiredCustomerSections)(
+    'renders the $heading customer page as a real read-only or gated route',
+    async (section) => {
+      const response = await createApp().request(section.path, {
+        headers: {
+          [mockBrowserSessionHeader]: 'dev-session',
+        },
+      });
+      const html = await response.text();
+      const dom = new JSDOM(html, { url: `http://localhost${section.path}` });
+
+      try {
+        const document = dom.window.document;
+
+        expect(response.status).toBe(200);
+        expect(response.headers.get('content-type')).toContain('text/html');
+        expect(
+          document.querySelector('[data-testid="customer-page-heading"]')?.textContent,
+        ).toBe(section.heading);
+        expect(document.querySelector('[data-testid="customer-section-page"]')).not.toBeNull();
+        expect(document.body.textContent).toContain(
+          section.path === '/billing' || section.path === '/settings'
+            ? 'This feature is gated.'
+            : section.path === '/api-keys' || section.path === '/processors'
+              ? 'Credential management is ready.'
+              : 'Read-only view ready.',
+        );
+
+        if (section.path === '/api-keys') {
+          expect(document.querySelector('#project-api-key-manager')?.textContent).toBe(
+            'Project API keys',
+          );
+          expect(document.querySelector('form input[name="name"]')).not.toBeNull();
+          expect(document.body.textContent).toContain('Create API key');
+        }
+
+        if (section.path === '/processors') {
+          expect(document.querySelector('#processor-agent-manager')?.textContent).toBe(
+            'Processor agents',
+          );
+          expect(document.body.textContent).toContain('Register agent');
+        }
+      } finally {
+        dom.window.close();
+      }
+    },
+  );
 
   it('keeps non-admin customer users out of the admin interface', async () => {
     const app = createApp({
@@ -74,7 +142,7 @@ describe('customer workspace SSR route', () => {
           customer: {
             ...defaultMockAuthContext,
             sessionId: 'customer',
-            permissions: ['jobs:read', 'workflows:read'],
+            permissions: ['project:read', 'jobs:read', 'workflows:read'],
           },
         },
       }),
@@ -110,6 +178,7 @@ describe('admin SSR route', () => {
     expect(html).toContain('Protected-ready admin route');
     expect(html).toContain('__HELIX_DEHYDRATED_STATE__');
     expect(html).toContain('/src/entry-client.tsx');
+    expect(html).toContain('Sign out');
   });
 
   it('renders the full admin navigation map with safe disabled steering controls', async () => {
@@ -161,14 +230,42 @@ describe('admin SSR route', () => {
         },
       });
       const html = await response.text();
+      const dom = new JSDOM(html, { url: `http://localhost${section.path}` });
 
-      expect(response.status).toBe(200);
-      expect(response.headers.get('content-type')).toContain('text/html');
-      expect(html).toContain(section.heading);
+      try {
+        expect(response.status).toBe(200);
+        expect(response.headers.get('content-type')).toContain('text/html');
+        expect(
+          dom.window.document.querySelector('[data-testid="admin-page-heading"]')?.textContent,
+        ).toBe(section.heading);
+      } finally {
+        dom.window.close();
+      }
     },
   );
 
-  it('renders custom role editor controls on the Users/RBAC admin route', async () => {
+  it('renders read-only job and DLQ view copy on the admin jobs routes', async () => {
+    const jobsResponse = await createApp().request('/admin/jobs', {
+      headers: { [mockBrowserSessionHeader]: 'dev-session' },
+    });
+    const dlqResponse = await createApp().request('/admin/replay-dlq', {
+      headers: { [mockBrowserSessionHeader]: 'dev-session' },
+    });
+    const jobsHtml = await jobsResponse.text();
+    const dlqHtml = await dlqResponse.text();
+
+    expect(jobsResponse.status).toBe(200);
+    expect(jobsHtml).toContain('Read-only job views');
+    expect(jobsHtml).toContain('Job status, attempt history, and lease history are loaded in read-only mode.');
+    expect(jobsHtml).toContain('Raw payloads, logs, and failure messages stay hidden.');
+    expect(jobsHtml).toContain('Loading job status and history');
+    expect(dlqResponse.status).toBe(200);
+    expect(dlqHtml).toContain('Read-only DLQ entries');
+    expect(dlqHtml).toContain('Loading DLQ entries');
+    expect(dlqHtml).toContain('DLQ mutation and redrive controls remain disabled.');
+  });
+
+  it('renders local user and custom role controls on the Users/RBAC admin route', async () => {
     const response = await createApp().request('/admin/users-rbac', {
       headers: {
         [mockBrowserSessionHeader]: 'dev-session',
@@ -179,9 +276,22 @@ describe('admin SSR route', () => {
 
     try {
       const document = dom.window.document;
+      const userManager = document.querySelector('[aria-labelledby="local-user-manager-heading"]');
       const editor = document.querySelector('[aria-label="Custom role editor"]');
 
       expect(response.status).toBe(200);
+      expect(userManager?.textContent).toContain('Local users');
+      expect(userManager?.querySelector('form[aria-label="Create local user"]')).not.toBeNull();
+      expect(userManager?.querySelector('input[name="email"][type="email"]')).not.toBeNull();
+      expect(userManager?.querySelector('input[name="displayName"]')).not.toBeNull();
+      const passwordInput = userManager?.querySelector(
+        'input[name="password"][minlength="12"][autocomplete="new-password"]',
+      );
+      expect(passwordInput).not.toBeNull();
+      expect(passwordInput?.hasAttribute('value')).toBe(false);
+      expect(userManager?.querySelector('input[name="permissions"][value="jobs:read"]')).not.toBeNull();
+      expect(userManager?.textContent).toContain('Create user');
+      expect(userManager?.textContent).toContain('Refresh users');
       expect(editor?.textContent).toContain('Custom role editor');
       expect(editor?.querySelector('input[name="slug"]')).not.toBeNull();
       expect(editor?.querySelector('input[name="name"]')).not.toBeNull();

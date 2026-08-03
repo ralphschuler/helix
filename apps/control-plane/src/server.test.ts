@@ -15,6 +15,40 @@ describe('control-plane Hono server', () => {
     });
   });
 
+  it('distinguishes dependency readiness from process liveness', async () => {
+    const ready = await createApp({
+      readinessCheck: async () => undefined,
+    }).request('/ready');
+    const unavailable = await createApp({
+      readinessCheck: async () => {
+        throw new Error('database offline');
+      },
+    }).request('/ready');
+
+    expect(ready.status).toBe(200);
+    await expect(ready.json()).resolves.toEqual({
+      service: '@helix/control-plane',
+      status: 'ready',
+    });
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.headers.get('cache-control')).toBe('no-store');
+    await expect(unavailable.json()).resolves.toEqual({
+      service: '@helix/control-plane',
+      status: 'unavailable',
+    });
+  });
+
+  it('rejects oversized request bodies before route-specific parsing or authentication', async () => {
+    const response = await createApp().request('/auth/login', {
+      body: 'x'.repeat(1024 * 1024 + 1),
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      method: 'POST',
+    });
+
+    expect(response.status).toBe(413);
+    await expect(response.json()).resolves.toEqual({ error: 'payload_too_large' });
+  });
+
   it('authenticates bearer tokens against project keys and agent tokens for API routes', async () => {
     const projectAuth: AuthContext = {
       tenantId: '01890f42-98c4-7cc3-8a5e-0c567f1d3a77',

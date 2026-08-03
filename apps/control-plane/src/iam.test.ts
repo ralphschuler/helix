@@ -25,6 +25,7 @@ import {
   type AgentTokenRecord,
 } from './features/agents/agent-auth.js';
 import type { SecurityAuditEvent, SecurityAuditSink } from './features/iam/security-audit.js';
+import { assertTokenSecretConfiguration } from './features/iam/token-secrets.js';
 
 const tenantId = '01890f42-98c4-7cc3-8a5e-0c567f1d3a77';
 const otherTenantId = '01890f42-98c4-7cc3-9a5e-0c567f1d3a76';
@@ -37,7 +38,7 @@ function authContext(permissions: readonly Permission[]): AuthContext {
     projectId,
     principal: {
       type: 'user',
-      id: 'stytch-member-1',
+      id: 'local-user-1',
     },
     permissions: [...permissions],
   };
@@ -124,6 +125,16 @@ class RecordingProjectApiKeyRepository implements ProjectApiKeyRepository {
     return null;
   }
 
+  async list(input: {
+    readonly tenantId: string;
+    readonly projectId: string;
+  }): Promise<ProjectApiKeyRecord[]> {
+    return [...this.records.values()].filter(
+      (record) =>
+        record.tenantId === input.tenantId && record.projectId === input.projectId,
+    );
+  }
+
   async markRevoked(input: {
     readonly id: string;
     readonly revokedAt: Date;
@@ -165,6 +176,16 @@ class RecordingAgentRepository implements AgentRepository {
     }
 
     return null;
+  }
+
+  async listAgents(input: {
+    readonly tenantId: string;
+    readonly projectId: string;
+  }): Promise<AgentRecord[]> {
+    return [...this.agents.values()].filter(
+      (record) =>
+        record.tenantId === input.tenantId && record.projectId === input.projectId,
+    );
   }
 
   async markAgentRevoked(input: {
@@ -311,7 +332,7 @@ describe('custom role editor internals', () => {
       projectId: null,
       actor: {
         type: 'user',
-        id: 'stytch-member-1',
+        id: 'local-user-1',
       },
       resourceType: 'custom_role',
       resourceId: created.id,
@@ -368,7 +389,7 @@ describe('project API key internals', () => {
     });
 
     const created = await service.createProjectApiKey(
-      authContext(['project_api_keys:create']),
+      authContext(['project_api_keys:create', 'jobs:create']),
       {
         tenantId,
         projectId,
@@ -390,7 +411,7 @@ describe('project API key internals', () => {
       keyPrefix: created.keyPrefix,
       permissions: ['jobs:create'],
       revokedAt: null,
-      secretHashSha256: expect.stringMatching(/^[a-f0-9]{64}$/u),
+      secretHashSha256: expect.stringMatching(/^hmac-sha256:[a-f0-9]{64}$/u),
     });
 
     await expect(service.authenticateProjectApiKey(created.token)).resolves.toEqual({
@@ -420,11 +441,33 @@ describe('project API key internals', () => {
       projectId,
       actor: {
         type: 'user',
-        id: 'stytch-member-1',
+        id: 'local-user-1',
       },
       resourceType: 'project_api_key',
       resourceId: created.id,
     });
+  });
+
+  it('rejects API keys that grant a permission the creator does not hold', async () => {
+    const repository = new RecordingProjectApiKeyRepository();
+    const auditSink = new RecordingAuditSink();
+    const service = new ProjectApiKeyService({
+      auditSink,
+      generateId: sequence(['01890f42-98c4-7cc3-aa5e-0c567f1d3a94']),
+      generateSecretPart: sequence(['unused-prefix', 'unused-secret']),
+      repository,
+    });
+
+    await expect(
+      service.createProjectApiKey(authContext(['project_api_keys:create']), {
+        tenantId,
+        projectId,
+        name: 'Escalating key',
+        permissions: ['jobs:create'],
+      }),
+    ).rejects.toThrow(AuthorizationError);
+    expect(repository.records).toHaveLength(0);
+    expect(auditSink.events).toHaveLength(0);
   });
 });
 
@@ -447,12 +490,15 @@ describe('agent credential and token internals', () => {
       tokenTtlMillis: 15 * 60 * 1000,
     });
 
-    const registered = await service.registerAgent(authContext(['agents:register']), {
+    const registered = await service.registerAgent(
+      authContext(['agents:register', 'agents:claim']),
+      {
       tenantId,
       projectId,
       name: 'GPU runner',
       permissions: ['agents:claim'],
-    });
+      },
+    );
 
     expect(registered).toEqual({
       id: '01890f42-98c4-7cc3-aa5e-0c567f1d3aa1',
@@ -508,5 +554,53 @@ describe('agent credential and token internals', () => {
       'agent_token.issued',
       'agent.revoked',
     ]);
+  });
+
+  it('rejects agents that grant a permission the creator does not hold', async () => {
+    const repository = new RecordingAgentRepository();
+    const auditSink = new RecordingAuditSink();
+    const service = new AgentAuthService({
+      auditSink,
+      generateId: sequence(['01890f42-98c4-7cc3-aa5e-0c567f1d3ab1']),
+      generateSecretPart: sequence(['unused-prefix', 'unused-secret']),
+      repository,
+    });
+
+    await expect(
+      service.registerAgent(authContext(['agents:register']), {
+        tenantId,
+        projectId,
+        name: 'Escalating agent',
+        permissions: ['agents:claim'],
+      }),
+    ).rejects.toThrow(AuthorizationError);
+    expect(repository.agents).toHaveLength(0);
+    expect(auditSink.events).toHaveLength(0);
+  });
+});
+
+describe('machine credential secret configuration', () => {
+  it('requires an installation-specific pepper in production', () => {
+    expect(() => assertTokenSecretConfiguration({ NODE_ENV: 'production' })).toThrow(
+      /HELIX_TOKEN_SECRET_PEPPER must contain at least 32 non-placeholder bytes/u,
+    );
+    expect(() =>
+      assertTokenSecretConfiguration({
+        HELIX_TOKEN_SECRET_PEPPER: 'a-production-only-pepper-with-32-bytes',
+        NODE_ENV: 'production',
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertTokenSecretConfiguration({
+        HELIX_TOKEN_SECRET_PEPPER: 'too-short',
+        NODE_ENV: 'production',
+      }),
+    ).toThrow(/HELIX_TOKEN_SECRET_PEPPER must contain at least 32 non-placeholder bytes/u);
+    expect(() =>
+      assertTokenSecretConfiguration({
+        HELIX_TOKEN_SECRET_PEPPER: 'replace-with-another-32-byte-random-secret',
+        NODE_ENV: 'production',
+      }),
+    ).toThrow(/non-placeholder/u);
   });
 });

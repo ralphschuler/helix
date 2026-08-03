@@ -120,6 +120,85 @@ function requireInfraSmokeTooling() {
   }
 }
 
+function requireEnvAwareRootRuntimeScripts() {
+  const scripts = [
+    ['start', 'apps/control-plane/dist/server/node.js'],
+    ['db:migrate', 'apps/control-plane/src/db/migrate-cli.ts'],
+    ['db:migrate:production', 'apps/control-plane/dist/server/migrate-cli.js'],
+    ['auth:bootstrap', 'apps/control-plane/src/features/auth/bootstrap-cli.ts'],
+    ['auth:bootstrap:production', 'apps/control-plane/dist/server/bootstrap-cli.js'],
+    ['auth:reset-password', 'apps/control-plane/src/features/auth/reset-password-cli.ts'],
+    ['auth:reset-password:production', 'apps/control-plane/dist/server/reset-password-cli.js'],
+    ['infra:smoke', 'scripts/infra-smoke.mjs'],
+  ];
+
+  for (const [name, entryPoint] of scripts) {
+    requireRootScript(name, entryPoint);
+    const script = rootPackage.scripts?.[name];
+
+    if (script && !script.includes('node --env-file-if-exists=.env')) {
+      fail(`package.json ${name} must load optional root .env configuration: ${script}`);
+    }
+  }
+}
+
+function requireProductionBootstrapDocumentation() {
+  if (!requireFile('README.md')) return;
+
+  const readme = readFileSync('README.md', 'utf8');
+  const migrateIndex = readme.indexOf('NODE_ENV=production yarn db:migrate:production');
+  const bootstrapIndex = readme.indexOf('NODE_ENV=production yarn auth:bootstrap:production');
+  const startIndex = readme.indexOf('NODE_ENV=production yarn start');
+
+  if (
+    migrateIndex === -1 ||
+    bootstrapIndex === -1 ||
+    startIndex === -1 ||
+    !(migrateIndex < bootstrapIndex && bootstrapIndex < startIndex)
+  ) {
+    fail('README.md must document production migration, admin bootstrap, and start in that order');
+  }
+}
+
+function requireBootstrapScopeConfiguration() {
+  const scopeVariables = [
+    ['HELIX_BOOTSTRAP_TENANT_SLUG', 'default'],
+    ['HELIX_BOOTSTRAP_TENANT_NAME', 'Helix'],
+    ['HELIX_BOOTSTRAP_ORGANIZATION_SLUG', 'default'],
+    ['HELIX_BOOTSTRAP_ORGANIZATION_NAME', 'Helix'],
+    ['HELIX_BOOTSTRAP_PROJECT_SLUG', 'default'],
+    ['HELIX_BOOTSTRAP_PROJECT_NAME', 'Default'],
+  ];
+
+  if (!requireFile('.env.example') || !requireFile('docker-compose.yml')) return;
+
+  const exampleEnvironment = readFileSync('.env.example', 'utf8');
+  const compose = readFileSync('docker-compose.yml', 'utf8');
+
+  for (const [name, freshInstallDefault] of scopeVariables) {
+    if (!exampleEnvironment.includes(`${name}=${freshInstallDefault}`)) {
+      fail(`.env.example must define ${name}=${freshInstallDefault}`);
+    }
+
+    if (!compose.includes(`${name}: \${${name}:-${freshInstallDefault}}`)) {
+      fail(`docker-compose.yml bootstrap must pass ${name} with its fresh-install default`);
+    }
+  }
+
+  if (!requireFile('README.md')) return;
+
+  const readme = readFileSync('README.md', 'utf8');
+  for (const name of scopeVariables.filter(([name]) => name.endsWith('_SLUG')).map(([name]) => name)) {
+    if (!readme.includes(name)) {
+      fail(`README.md upgrade instructions must identify ${name}`);
+    }
+  }
+
+  if (!readme.includes('only for a genuinely new, empty installation')) {
+    fail('README.md must reserve default bootstrap scope values for new empty installations');
+  }
+}
+
 function requireControlPlaneTopology() {
   requireFile('apps/control-plane/package.json');
 
@@ -139,6 +218,9 @@ requireFile('eslint.config.js');
 requireFile('vitest.config.ts');
 requireCiCorepackSafety();
 requireInfraSmokeTooling();
+requireEnvAwareRootRuntimeScripts();
+requireProductionBootstrapDocumentation();
+requireBootstrapScopeConfiguration();
 requireControlPlaneTopology();
 
 const packages = workspacePackagePaths();

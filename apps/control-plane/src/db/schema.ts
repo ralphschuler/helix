@@ -1,5 +1,18 @@
-import type { ColumnType } from 'kysely';
-import type { AttemptState, BillingStatus, ChecksumAlgorithm, JobState, LeaseState, ProcessorHealthStatus, StorageObjectKind, StorageProvider, WorkflowRunRecord, WorkflowStepRecord } from '@helix/contracts';
+import type { ColumnType, GeneratedAlways } from 'kysely';
+import type {
+  AttemptState,
+  BillingStatus,
+  ChecksumAlgorithm,
+  JobState,
+  LeaseState,
+  ProcessorHealthStatus,
+  ScheduleMisfirePolicy,
+  ScheduleState,
+  StorageObjectKind,
+  StorageProvider,
+  WorkflowRunRecord,
+  WorkflowStepRecord,
+} from '@helix/contracts';
 
 export type TimestampColumn = ColumnType<Date, Date | string | undefined, Date | string>;
 export type NullableTimestampColumn = ColumnType<
@@ -42,9 +55,45 @@ export interface OrganizationsTable {
   tenant_id: string;
   slug: string;
   name: string;
-  stytch_organization_id: string | null;
   created_at: TimestampColumn;
   updated_at: TimestampColumn;
+}
+
+export interface LocalUsersTable {
+  id: string;
+  email: string;
+  normalized_email: string;
+  display_name: string;
+  password_hash_scrypt: string;
+  disabled_at: NullableTimestampColumn;
+  password_changed_at: TimestampColumn;
+  created_at: TimestampColumn;
+  updated_at: TimestampColumn;
+}
+
+export interface UserProjectMembershipsTable {
+  id: string;
+  user_id: string;
+  tenant_id: string;
+  project_id: string;
+  permissions_json: StringArrayJsonColumn;
+  is_default: ColumnType<boolean, boolean | undefined, boolean>;
+  disabled_at: NullableTimestampColumn;
+  created_at: TimestampColumn;
+  updated_at: TimestampColumn;
+}
+
+export interface BrowserSessionsTable {
+  id: string;
+  user_id: string;
+  membership_id: string;
+  token_hash_sha256: string;
+  csrf_token_hash_sha256: string;
+  created_at: TimestampColumn;
+  last_seen_at: TimestampColumn;
+  idle_expires_at: TimestampColumn;
+  absolute_expires_at: TimestampColumn;
+  revoked_at: NullableTimestampColumn;
 }
 
 export interface ProjectsTable {
@@ -182,12 +231,90 @@ export interface RuntimeEventsTable {
   id: string;
   tenant_id: string;
   project_id: string;
+  sequence: GeneratedAlways<number | string>;
   event_type: string;
   event_version: number;
   ordering_key: string;
   payload_json: JsonColumn;
   occurred_at: TimestampColumn;
   recorded_at: TimestampColumn;
+  projected_at: TimestampColumn;
+  retained_until: NullableTimestampColumn;
+}
+
+export type ScheduleStateColumn = ColumnType<
+  ScheduleState,
+  ScheduleState | undefined,
+  ScheduleState
+>;
+export type ScheduleMisfirePolicyColumn = ColumnType<
+  ScheduleMisfirePolicy,
+  ScheduleMisfirePolicy | undefined,
+  ScheduleMisfirePolicy
+>;
+
+export interface SchedulesTable {
+  id: string;
+  tenant_id: string;
+  project_id: string;
+  name: string;
+  description: NullableTextColumn;
+  state: ScheduleStateColumn;
+  target_json: JsonColumn;
+  mode_json: JsonColumn;
+  misfire_policy: ScheduleMisfirePolicyColumn;
+  fire_idempotency_key_prefix: string;
+  metadata_json: JsonColumn;
+  created_at: TimestampColumn;
+  updated_at: TimestampColumn;
+  deleted_at: NullableTimestampColumn;
+}
+
+export interface ScheduleExecutionCursorsTable {
+  tenant_id: string;
+  project_id: string;
+  schedule_id: string;
+  definition_fingerprint_sha256: string;
+  definition_updated_at: TimestampColumn;
+  evaluated_through: TimestampColumn;
+  created_at: TimestampColumn;
+  updated_at: TimestampColumn;
+}
+
+export type ScheduleFireState =
+  | 'pending'
+  | 'claimed'
+  | 'retry_wait'
+  | 'completed'
+  | 'failed'
+  | 'superseded';
+export type ScheduleFireStateColumn = ColumnType<
+  ScheduleFireState,
+  ScheduleFireState | undefined,
+  ScheduleFireState
+>;
+
+export interface ScheduleFiresTable {
+  id: string;
+  tenant_id: string;
+  project_id: string;
+  schedule_id: string;
+  definition_fingerprint_sha256: string;
+  scheduled_for: TimestampColumn;
+  fire_idempotency_key: string;
+  target_json: JsonColumn;
+  state: ScheduleFireStateColumn;
+  attempt_count: DefaultedNumberColumn;
+  next_attempt_at: TimestampColumn;
+  claim_owner: NullableTextColumn;
+  claim_token: NullableTextColumn;
+  claimed_at: NullableTimestampColumn;
+  lease_expires_at: NullableTimestampColumn;
+  completed_at: NullableTimestampColumn;
+  failed_at: NullableTimestampColumn;
+  last_error: NullableTextColumn;
+  created_at: TimestampColumn;
+  updated_at: TimestampColumn;
 }
 
 export type RuntimeOutboxStatus = 'pending' | 'published' | 'failed';
@@ -445,6 +572,9 @@ export interface HelixDatabase {
   tenants: TenantsTable;
   organizations: OrganizationsTable;
   projects: ProjectsTable;
+  local_users: LocalUsersTable;
+  user_project_memberships: UserProjectMembershipsTable;
+  browser_sessions: BrowserSessionsTable;
   audit_events: AuditEventsTable;
   retention_policies: RetentionPoliciesTable;
   custom_roles: CustomRolesTable;
@@ -465,6 +595,9 @@ export interface HelixDatabase {
   job_attempts: JobAttemptsTable;
   job_leases: JobLeasesTable;
   processor_registrations: ProcessorRegistrationsTable;
+  schedules: SchedulesTable;
+  schedule_execution_cursors: ScheduleExecutionCursorsTable;
+  schedule_fires: ScheduleFiresTable;
   runtime_events: RuntimeEventsTable;
   runtime_outbox: RuntimeOutboxTable;
   runtime_inbox: RuntimeInboxTable;

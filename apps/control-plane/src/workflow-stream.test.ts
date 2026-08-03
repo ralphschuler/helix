@@ -4,6 +4,7 @@ import type { AuthContext } from '@helix/contracts';
 import { InMemoryRuntimeEventStoreProjection } from './features/runtime/event-store.js';
 import { InMemoryWorkflowRepository, WorkflowService } from './features/workflows/workflow-service.js';
 import { createApp, type ApiAuthProvider } from './server/app.js';
+import { readSseUntil } from './test-support/sse.js';
 
 const tenantId = '01890f42-98c4-7cc3-8a5e-0c567f1d3a77';
 const projectId = '01890f42-98c4-7cc3-9a5e-0c567f1d3a78';
@@ -87,7 +88,10 @@ describe('workflow event stream API', () => {
     const firstResponse = await app.request(`/api/v1/workflows/${workflowId}/stream?limit=1`, {
       headers: { authorization: 'Bearer valid-project-token' },
     });
-    const firstBody = await firstResponse.text();
+    const firstBody = await readSseUntil(
+      firstResponse,
+      (body) => body.includes('"stepId":"step-1"'),
+    );
     const cursor = firstBody.match(/^id: (.+)$/m)?.[1];
 
     expect(firstResponse.status).toBe(200);
@@ -100,7 +104,10 @@ describe('workflow event stream API', () => {
     const resumedResponse = await app.request(`/api/v1/workflows/${workflowId}/stream?cursor=${encodeURIComponent(cursor ?? '')}`, {
       headers: { authorization: 'Bearer valid-project-token' },
     });
-    const resumedBody = await resumedResponse.text();
+    const resumedBody = await readSseUntil(
+      resumedResponse,
+      (body) => body.includes('"stepId":"step-2"'),
+    );
 
     expect(resumedResponse.status).toBe(200);
     expect(resumedBody).toContain('"stepId":"step-2"');

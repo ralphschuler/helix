@@ -167,6 +167,7 @@ export type JobRepositoryFailAttemptResult = JobRepositoryTerminalAttemptResult;
 export interface JobRepositoryExpireLeasesInput extends TenantProjectScope {
   readonly now: Date;
   readonly limit: number;
+  readonly createExpiryEvents: (transition: ExpiredLeaseResult) => JobRepositoryClaimEvents;
 }
 
 export interface JobRepository {
@@ -195,6 +196,7 @@ export interface JobServiceOptions {
   readonly processorRepository?: ProcessorRegistryRepository | undefined;
   readonly routingPolicy?: RoutingPolicy;
   readonly onJobCompleted?: ((job: JobRecord) => Promise<void>) | undefined;
+  readonly onJobCompletionError?: ((error: unknown, job: JobRecord) => void) | undefined;
   readonly now?: () => Date;
   readonly generateId?: () => string;
 }
@@ -218,6 +220,7 @@ export class JobService {
   private readonly processorRepository: ProcessorRegistryRepository | undefined;
   private readonly routingPolicy: RoutingPolicy;
   private readonly onJobCompleted: ((job: JobRecord) => Promise<void>) | undefined;
+  private readonly onJobCompletionError: ((error: unknown, job: JobRecord) => void) | undefined;
   private readonly now: () => Date;
   private readonly generateId: () => string;
 
@@ -226,6 +229,7 @@ export class JobService {
     this.processorRepository = options.processorRepository;
     this.routingPolicy = options.routingPolicy ?? new CapabilityRoutingPolicy();
     this.onJobCompleted = options.onJobCompleted;
+    this.onJobCompletionError = options.onJobCompletionError;
     this.now = options.now ?? (() => new Date());
     this.generateId = options.generateId ?? (() => randomUuidV7LikeId(this.now()));
   }
@@ -457,7 +461,7 @@ export class JobService {
     }
 
     if (result.status === 'applied' || result.status === 'duplicate') {
-      await this.onJobCompleted?.(result.transition.job);
+      await this.notifyJobCompleted(result.transition.job);
     }
 
     return {
@@ -528,6 +532,7 @@ export class JobService {
       projectId: input.projectId,
       now: timestamp,
       limit: normalizeLimit(input.limit),
+      createExpiryEvents: (transition) => this.createLeaseExpiredEvents(transition, timestamp),
     });
   }
 
@@ -546,6 +551,26 @@ export class JobService {
     });
   }
 
+  /**
+   * Workflow advancement is a recoverable post-commit projection. A callback
+   * failure must not turn an already committed job completion into a false 5xx.
+   */
+  private async notifyJobCompleted(job: JobRecord): Promise<void> {
+    if (this.onJobCompleted === undefined) {
+      return;
+    }
+
+    try {
+      await this.onJobCompleted(job);
+    } catch (error) {
+      try {
+        this.onJobCompletionError?.(error, job);
+      } catch {
+        // Logging/telemetry must not alter the committed completion response.
+      }
+    }
+  }
+
   private createClaimEvents(claim: ClaimedJobRecord, timestamp: Date): JobRepositoryClaimEvents {
     const event = this.createRuntimeEvent({
       eventType: 'job.claimed',
@@ -560,6 +585,31 @@ export class JobService {
         leaseId: claim.lease.id,
         agentId: claim.lease.agentId,
         claimedAt: timestamp.toISOString(),
+      },
+      timestamp,
+    });
+
+    return { events: [event], outbox: [this.createRuntimeOutbox(event, timestamp)] };
+  }
+
+  private createLeaseExpiredEvents(
+    transition: ExpiredLeaseResult,
+    timestamp: Date,
+  ): JobRepositoryClaimEvents {
+    const event = this.createRuntimeEvent({
+      eventType: 'job.lease.expired',
+      tenantId: transition.job.tenantId,
+      projectId: transition.job.projectId,
+      jobId: transition.job.id,
+      payload: {
+        tenantId: transition.job.tenantId,
+        projectId: transition.job.projectId,
+        jobId: transition.job.id,
+        attemptId: transition.attempt.id,
+        leaseId: transition.lease.id,
+        agentId: transition.lease.agentId,
+        jobState: transition.job.state,
+        expiredAt: timestamp.toISOString(),
       },
       timestamp,
     });
@@ -1043,7 +1093,11 @@ export class InMemoryJobRepository implements JobRepository {
       this.replaceLease(updatedLease);
       this.replaceAttempt(updatedAttempt);
       this.replaceJob(updatedJob);
-      expired.push({ job: updatedJob, attempt: updatedAttempt, lease: updatedLease });
+      const transition = { job: updatedJob, attempt: updatedAttempt, lease: updatedLease };
+      const expiryEvents = input.createExpiryEvents(transition);
+      this.runtimeEvents.push(...expiryEvents.events);
+      this.runtimeOutbox.push(...expiryEvents.outbox);
+      expired.push(transition);
     }
 
     return expired;
@@ -1818,11 +1872,22 @@ export class KyselyJobRepository implements JobRepository {
           continue;
         }
 
-        expired.push({
+        const transition = {
           job: toJobRecord(updatedJob),
           attempt: toJobAttemptRecord(updatedAttempt),
           lease: toJobLeaseRecord(updatedLease),
-        });
+        };
+        const expiryEvents = input.createExpiryEvents(transition);
+
+        for (const event of expiryEvents.events) {
+          await transaction.insertInto('runtime_events').values(toRuntimeEventRow(event)).execute();
+        }
+
+        for (const outbox of expiryEvents.outbox) {
+          await transaction.insertInto('runtime_outbox').values(toRuntimeOutboxRow(outbox)).execute();
+        }
+
+        expired.push(transition);
       }
 
       return expired;

@@ -11,10 +11,16 @@ import { useQuery } from '@tanstack/react-query';
 import type { QueryClient } from '@tanstack/react-query';
 import { permissionCatalog } from '@helix/contracts';
 
+import { LogoutControl } from '../ui/LogoutControl.js';
+import { LocalUserManager } from './LocalUserManager.js';
 import {
+  adminJobViewsQueryOptions,
   adminOpsDashboardQueryOptions,
   adminOverviewQueryOptions,
-  findAdminSectionById,
+  findAdminSectionByPath,
+  type AdminJobDetail,
+  type AdminJobSummary,
+  type AdminJobViewsResponse,
   type AdminOverview,
   type AdminSection,
 } from './queries.js';
@@ -47,10 +53,11 @@ const adminSectionRoute = createRoute({
     const overview = await context.queryClient.ensureQueryData(
       adminOverviewQueryOptions,
     );
-    const section = findAdminSectionById(params.sectionId);
+    const sectionPath = `/admin/${params.sectionId}`;
+    const section = findAdminSectionByPath(sectionPath);
 
     if (section === undefined) {
-      throw new Error(`Unknown admin section: ${params.sectionId}`);
+      throw new Error(`Unknown admin section: ${sectionPath}`);
     }
 
     return { overview, section };
@@ -104,12 +111,16 @@ function AdminShell({
   }
 
   return (
-    <main data-testid="admin-shell" aria-label="Helix admin shell">
-      <p>{overview.workspace}</p>
-      <h1>{activeSection.heading}</h1>
-      <p>{overview.routeStatus}</p>
-      <nav aria-label="Admin sections">
-        <ul>
+    <main className="helix-shell" data-testid="admin-shell" aria-label="Helix admin shell">
+      <header className="shell-header">
+        <div>
+          <p className="eyebrow">{overview.workspace}</p>
+          <p className="shell-status">{overview.routeStatus}</p>
+        </div>
+        <LogoutControl />
+      </header>
+      <nav className="section-navigation" aria-label="Admin sections">
+        <ul className="navigation-list">
           {overview.sections.map((navigationSection) => (
             <li key={navigationSection.id}>
               <a
@@ -124,16 +135,24 @@ function AdminShell({
           ))}
         </ul>
       </nav>
-      <section aria-labelledby="admin-section-summary">
-        <h2 id="admin-section-summary">{activeSection.label}</h2>
+      <section className="hero-panel" aria-labelledby="admin-page-heading">
+        <p className="eyebrow">Admin section</p>
+        <h1 id="admin-page-heading" data-testid="admin-page-heading">{activeSection.heading}</h1>
         <p>{activeSection.summary}</p>
         <p>{overview.rawDataPolicy}</p>
       </section>
-      {activeSection.id === 'jobs' || activeSection.id === 'workflows' || activeSection.id === 'health' ? (
+      {activeSection.id === 'admin-jobs' ? <AdminJobViews /> : null}
+      {activeSection.id === 'replay-dlq' ? <AdminDlqViews /> : null}
+      {activeSection.id === 'admin-jobs' || activeSection.id === 'admin-workflows' || activeSection.id === 'health' ? (
         <AdminOpsDashboard />
       ) : null}
-      {activeSection.id === 'users-rbac' ? <CustomRoleEditor /> : null}
-      <section aria-labelledby="admin-disabled-controls">
+      {activeSection.id === 'users-rbac' ? (
+        <div className="admin-management-grid">
+          <LocalUserManager />
+          <CustomRoleEditor />
+        </div>
+      ) : null}
+      <section className="surface-panel" aria-labelledby="admin-disabled-controls">
         <h2 id="admin-disabled-controls">Disabled steering controls</h2>
         <p>
           Dangerous broker, replay, DLQ, and quota actions are visible for map
@@ -161,6 +180,266 @@ function AdminShell({
       </section>
     </main>
   );
+}
+
+export type AdminJobViewsLoadState =
+  | { readonly status: 'loading' }
+  | { readonly status: 'error' }
+  | { readonly status: 'ready'; readonly data: AdminJobViewsResponse };
+
+export function AdminJobViews(): React.ReactElement {
+  const query = useQuery(adminJobViewsQueryOptions);
+
+  return (
+    <section className="surface-panel" aria-label="Read-only job views">
+      <h2>Read-only job views</h2>
+      <p>Job status, attempt history, and lease history are loaded in read-only mode.</p>
+      <p>Raw payloads, logs, and failure messages stay hidden.</p>
+      <AdminJobViewsContent state={toJobViewsLoadState(query)} />
+    </section>
+  );
+}
+
+export function AdminDlqViews(): React.ReactElement {
+  const query = useQuery(adminJobViewsQueryOptions);
+
+  return (
+    <section className="surface-panel" aria-label="Read-only DLQ entries">
+      <h2>Read-only DLQ entries</h2>
+      <p>Dead-lettered jobs and their attempt and lease history are loaded in read-only mode.</p>
+      <p>DLQ mutation and redrive controls remain disabled.</p>
+      <AdminDlqViewsContent state={toJobViewsLoadState(query)} />
+    </section>
+  );
+}
+
+export function AdminJobViewsContent({
+  state,
+}: {
+  readonly state: AdminJobViewsLoadState;
+}): React.ReactElement {
+  if (state.status === 'loading') {
+    return <p className="status-message" role="status">Loading job status and history…</p>;
+  }
+
+  if (state.status === 'error') {
+    return (
+      <p className="error-message" role="alert">
+        Job status and history could not be loaded. Try again later.
+      </p>
+    );
+  }
+
+  return (
+    <JobHistoryResults
+      data={state.data}
+      emptyMessage="No jobs are available for this project."
+      jobs={state.data.jobs}
+      listLabel="Project jobs"
+    />
+  );
+}
+
+export function AdminDlqViewsContent({
+  state,
+}: {
+  readonly state: AdminJobViewsLoadState;
+}): React.ReactElement {
+  if (state.status === 'loading') {
+    return <p className="status-message" role="status">Loading DLQ entries…</p>;
+  }
+
+  if (state.status === 'error') {
+    return (
+      <p className="error-message" role="alert">
+        DLQ entries could not be loaded. Try again later.
+      </p>
+    );
+  }
+
+  return (
+    <JobHistoryResults
+      data={state.data}
+      emptyMessage="No dead-lettered jobs are available for this project."
+      jobs={state.data.dlq}
+      listLabel="Dead-lettered jobs"
+    />
+  );
+}
+
+function JobHistoryResults({
+  data,
+  emptyMessage,
+  jobs,
+  listLabel,
+}: {
+  readonly data: AdminJobViewsResponse;
+  readonly emptyMessage: string;
+  readonly jobs: readonly AdminJobSummary[];
+  readonly listLabel: string;
+}): React.ReactElement {
+  if (jobs.length === 0) {
+    return <p className="empty-state">{emptyMessage}</p>;
+  }
+
+  return (
+    <>
+      <p className="status-message" role="status">
+        Loaded {jobs.length} {jobs.length === 1 ? 'entry' : 'entries'} for project{' '}
+        <code>{data.projectId}</code>.
+      </p>
+      <ol className="job-history-list" aria-label={listLabel}>
+        {jobs.map((job) => (
+          <JobHistoryCard
+            detail={data.details.find((candidate) => candidate.jobId === job.id)}
+            job={job}
+            key={job.id}
+          />
+        ))}
+      </ol>
+    </>
+  );
+}
+
+function JobHistoryCard({
+  detail,
+  job,
+}: {
+  readonly detail: AdminJobDetail | undefined;
+  readonly job: AdminJobSummary;
+}): React.ReactElement {
+  const attempts = detail?.attempts ?? [];
+  const leases = detail?.leases ?? [];
+
+  return (
+    <li className="job-history-card">
+      <article aria-labelledby={`job-${job.id}`}>
+        <div className="card-heading">
+          <h3 id={`job-${job.id}`}><code>{job.id}</code></h3>
+          <span className={`status-badge ${isFailureState(job.state) ? 'status-gated' : 'status-ready'}`}>
+            {formatState(job.state)}
+          </span>
+        </div>
+        <dl className="job-history-summary">
+          <div><dt>Priority</dt><dd>{job.priority}</dd></div>
+          <div><dt>Attempts</dt><dd>{job.attemptCount} of {job.maxAttempts}</dd></div>
+          <div><dt>Ready</dt><dd><Timestamp value={job.readyAt} /></dd></div>
+          <div><dt>Updated</dt><dd><Timestamp value={job.updatedAt} /></dd></div>
+          <div><dt>Finished</dt><dd><Timestamp value={job.finishedAt} /></dd></div>
+          <div><dt>Latest failure code</dt><dd>{job.latestFailureCode ?? 'None'}</dd></div>
+        </dl>
+        <JobAttemptHistory attempts={attempts} jobId={job.id} />
+        <JobLeaseHistory leases={leases} jobId={job.id} />
+      </article>
+    </li>
+  );
+}
+
+function JobAttemptHistory({
+  attempts,
+  jobId,
+}: {
+  readonly attempts: AdminJobDetail['attempts'];
+  readonly jobId: string;
+}): React.ReactElement {
+  return (
+    <section className="job-history-section" aria-labelledby={`job-${jobId}-attempts`}>
+      <h4 id={`job-${jobId}-attempts`}>Attempts</h4>
+      {attempts.length === 0 ? (
+        <p className="empty-state">No attempts have been recorded.</p>
+      ) : (
+        <ol className="execution-history-list" aria-label={`Attempts for job ${jobId}`}>
+          {attempts.map((attempt) => (
+            <li key={attempt.id}>
+              <div className="card-heading">
+                <strong>Attempt {attempt.attemptNumber}</strong>
+                <span>{formatState(attempt.state)}</span>
+              </div>
+              <dl className="job-history-summary">
+                <div><dt>Attempt ID</dt><dd><code>{attempt.id}</code></dd></div>
+                <div><dt>Agent</dt><dd>{attempt.agentId === null ? 'Unassigned' : <code>{attempt.agentId}</code>}</dd></div>
+                <div><dt>Started</dt><dd><Timestamp value={attempt.startedAt} /></dd></div>
+                <div><dt>Finished</dt><dd><Timestamp value={attempt.finishedAt} /></dd></div>
+                <div><dt>Failure code</dt><dd>{attempt.failureCode ?? 'None'}</dd></div>
+              </dl>
+            </li>
+          ))}
+        </ol>
+      )}
+    </section>
+  );
+}
+
+function JobLeaseHistory({
+  leases,
+  jobId,
+}: {
+  readonly leases: AdminJobDetail['leases'];
+  readonly jobId: string;
+}): React.ReactElement {
+  return (
+    <section className="job-history-section" aria-labelledby={`job-${jobId}-leases`}>
+      <h4 id={`job-${jobId}-leases`}>Leases</h4>
+      {leases.length === 0 ? (
+        <p className="empty-state">No leases have been recorded.</p>
+      ) : (
+        <ol className="execution-history-list" aria-label={`Leases for job ${jobId}`}>
+          {leases.map((lease) => (
+            <li key={lease.id}>
+              <div className="card-heading">
+                <strong><code>{lease.id}</code></strong>
+                <span>{formatState(lease.state)}</span>
+              </div>
+              <dl className="job-history-summary">
+                <div><dt>Attempt ID</dt><dd><code>{lease.attemptId}</code></dd></div>
+                <div><dt>Agent</dt><dd><code>{lease.agentId}</code></dd></div>
+                <div><dt>Acquired</dt><dd><Timestamp value={lease.acquiredAt} /></dd></div>
+                <div><dt>Expires</dt><dd><Timestamp value={lease.expiresAt} /></dd></div>
+                <div><dt>Last heartbeat</dt><dd><Timestamp value={lease.lastHeartbeatAt} /></dd></div>
+                <div><dt>Terminal transition</dt><dd><Timestamp value={lease.releasedAt ?? lease.expiredAt ?? lease.canceledAt} /></dd></div>
+              </dl>
+            </li>
+          ))}
+        </ol>
+      )}
+    </section>
+  );
+}
+
+function Timestamp({ value }: { readonly value: string | null }): React.ReactElement {
+  if (value === null) {
+    return <>Not yet</>;
+  }
+
+  const date = new Date(value);
+
+  return (
+    <time dateTime={value}>
+      {Number.isNaN(date.getTime()) ? value : date.toLocaleString('en-US', { timeZone: 'UTC' })}
+    </time>
+  );
+}
+
+function formatState(state: string): string {
+  return state.replaceAll('_', ' ');
+}
+
+function isFailureState(state: string): boolean {
+  return state === 'failed' || state === 'dead_lettered' || state === 'expired' || state === 'canceled';
+}
+
+function toJobViewsLoadState(
+  query: ReturnType<typeof useQuery<AdminJobViewsResponse>>,
+): AdminJobViewsLoadState {
+  if (query.isPending) {
+    return { status: 'loading' };
+  }
+
+  if (query.isError || query.data === undefined) {
+    return { status: 'error' };
+  }
+
+  return { status: 'ready', data: query.data };
 }
 
 function AdminOpsDashboard(): React.ReactElement {
@@ -247,7 +526,7 @@ function CustomRoleEditor(): React.ReactElement {
   }
 
   return (
-    <section aria-label="Custom role editor">
+    <section className="surface-panel" aria-label="Custom role editor">
       <h2>Custom role editor</h2>
       <p>
         Create tenant-scoped permission containers. Users can grant only permissions

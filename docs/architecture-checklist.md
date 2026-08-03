@@ -15,7 +15,7 @@ Use this checklist before merging implementation slices that affect durable exec
 - [ ] Durable resources are tenant and project scoped wherever product behavior can cross environments, applications, workers, billing, storage, schedules, or streams.
 - [ ] Browser users, API keys, agent tokens, and internal service paths cannot cross tenant/project boundaries without explicit authorized policy.
 - [ ] Permission checks use explicit permissions rather than hard-coded role names.
-- [ ] Stytch browser sessions, project API keys, and agent tokens remain separate authentication paths.
+- [ ] Local browser sessions, project API keys, and agent tokens remain separate authentication paths.
 
 ## Idempotency, leases, and recovery
 
@@ -60,5 +60,5 @@ Stop if any implementation path:
 - stores large artifacts directly in Kafka/Redpanda or unbounded core state rows;
 - enables replay/redrive without version compatibility, audit, idempotency, and side effects policy;
 - enables dangerous admin mutations before audited state machines and permission gates exist;
-- requires real Stytch, Stripe, production infrastructure, or secrets in CI;
+- requires real Stripe, production infrastructure, or production secrets in CI;
 - contradicts an accepted ADR without a new ADR replacing it.

@@ -15,7 +15,7 @@
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "check": "tsc --noEmit -p tsconfig.json",
     "test": "yarn run build && vitest run --passWithNoTests --config ../../vitest.config.ts --dir .",
-    "lint": "eslint . --max-warnings 0 --ignore-pattern dist/** --no-warn-ignored"
+    "lint": "eslint . --max-warnings 0 --ignore-pattern 'dist/**' --no-warn-ignored"
   },
   "type": "module",
   "dependencies": {

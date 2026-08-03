@@ -1,6 +1,10 @@
+import type { LocalAuthService } from './local-auth-service.js';
+
 export const mockBrowserSessionHeader = 'x-helix-mock-session';
 export const csrfHeaderName = 'x-csrf-token';
 export const csrfCookieName = 'helix_csrf';
+export const localSessionCookieName = 'helix_session';
+export const secureLocalSessionCookieName = '__Host-helix_session';
 
 const defaultMockSessionId = 'dev-session';
 
@@ -17,6 +21,9 @@ export interface BrowserAuthContext {
   readonly sessionId: string;
   readonly principal: BrowserAuthPrincipal;
   readonly permissions: readonly string[];
+  readonly email?: string;
+  readonly displayName?: string;
+  readonly verifyCsrfToken?: (token: string) => boolean;
 }
 
 export interface BrowserAuthRequest {
@@ -38,9 +45,9 @@ export type BrowserAuthEnvironment = Readonly<Record<string, string | undefined>
 export function createDefaultBrowserAuthProvider(
   environment: BrowserAuthEnvironment,
 ): BrowserAuthProvider {
-  if (environment.NODE_ENV === 'production') {
+  if (environment.NODE_ENV !== 'test') {
     throw new BrowserAuthConfigurationError(
-      'A production browserAuthProvider must be configured explicitly.',
+      'A browserAuthProvider must be configured explicitly outside tests.',
     );
   }
 
@@ -70,39 +77,19 @@ export function createMockBrowserAuthProvider(
 export const defaultMockAuthContext: BrowserAuthContext = {
   tenantId: '01890f42-98c4-7cc3-aa5e-0c567f1d3a79',
   projectId: '01890f42-98c4-7cc3-aa5e-0c567f1d3a7a',
-  organizationId: 'stytch-org-dev',
-  memberId: 'stytch-member-dev',
+  organizationId: 'local-org-dev',
+  memberId: 'local-user-dev',
   sessionId: defaultMockSessionId,
   principal: {
     type: 'user',
-    id: 'stytch-member-dev',
+    id: 'local-user-dev',
   },
-  permissions: ['admin:read'],
+  permissions: ['admin:read', 'project:read'],
 };
 
-export interface StytchSessionIdentity {
-  readonly tenantId: string;
-  readonly projectId: string;
-  readonly organizationId: string;
-  readonly memberId: string;
-  readonly sessionId: string;
-  readonly permissions: readonly string[];
-}
-
-export interface StytchSessionVerifierInput {
-  readonly sessionToken: string;
-  readonly headers: Headers;
-}
-
-export type StytchSessionVerifier = (
-  input: StytchSessionVerifierInput,
-) => Promise<StytchSessionIdentity | null>;
-
-export interface StytchBrowserAuthProviderOptions {
-  readonly projectId: string;
-  readonly secret: string;
+export interface LocalBrowserAuthProviderOptions {
+  readonly authService: LocalAuthService;
   readonly sessionCookieName?: string;
-  readonly verifySession?: StytchSessionVerifier;
 }
 
 export class BrowserAuthConfigurationError extends Error {
@@ -112,13 +99,10 @@ export class BrowserAuthConfigurationError extends Error {
   }
 }
 
-export function createStytchBrowserAuthProvider(
-  options: StytchBrowserAuthProviderOptions,
+export function createLocalBrowserAuthProvider(
+  options: LocalBrowserAuthProviderOptions,
 ): BrowserAuthProvider {
-  assertNonBlank(options.projectId, 'Stytch project ID');
-  assertNonBlank(options.secret, 'Stytch secret');
-
-  const sessionCookieName = options.sessionCookieName ?? 'stytch_session';
+  const sessionCookieName = options.sessionCookieName ?? localSessionCookieName;
 
   return {
     async authenticate(request) {
@@ -128,16 +112,7 @@ export function createStytchBrowserAuthProvider(
         return null;
       }
 
-      if (options.verifySession === undefined) {
-        throw new BrowserAuthConfigurationError(
-          'Stytch session verifier is not configured.',
-        );
-      }
-
-      const identity = await options.verifySession({
-        headers: request.headers,
-        sessionToken,
-      });
+      const identity = await options.authService.authenticateSessionToken(sessionToken);
 
       if (identity === null) {
         return null;
@@ -147,19 +122,25 @@ export function createStytchBrowserAuthProvider(
         tenantId: identity.tenantId,
         projectId: identity.projectId,
         organizationId: identity.organizationId,
-        memberId: identity.memberId,
+        memberId: identity.userId,
         sessionId: identity.sessionId,
         principal: {
           type: 'user',
-          id: identity.memberId,
+          id: identity.userId,
         },
         permissions: identity.permissions,
+        email: identity.email,
+        displayName: identity.displayName,
+        verifyCsrfToken: (token) => options.authService.verifyCsrfToken(identity, token),
       };
     },
   };
 }
 
-export function hasValidCsrfToken(headers: Headers): boolean {
+export function hasValidCsrfToken(
+  headers: Headers,
+  authContext?: BrowserAuthContext,
+): boolean {
   const headerToken = headers.get(csrfHeaderName)?.trim();
   const cookieToken = getCookieValue(headers, csrfCookieName)?.trim();
 
@@ -167,7 +148,8 @@ export function hasValidCsrfToken(headers: Headers): boolean {
     headerToken !== undefined &&
     cookieToken !== undefined &&
     headerToken.length > 0 &&
-    headerToken === cookieToken
+    headerToken === cookieToken &&
+    (authContext?.verifyCsrfToken?.(headerToken) ?? true)
   );
 }
 
@@ -187,10 +169,4 @@ export function getCookieValue(headers: Headers, name: string): string | null {
   }
 
   return null;
-}
-
-function assertNonBlank(value: string, label: string): void {
-  if (value.trim().length === 0) {
-    throw new BrowserAuthConfigurationError(`${label} is required.`);
-  }
 }

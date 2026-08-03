@@ -1,15 +1,24 @@
 import type { Kysely, Selectable } from 'kysely';
-import type { AuthContext, Permission, TenantProjectScope } from '@helix/contracts';
+import {
+  permissionCatalog,
+  type AuthContext,
+  type Permission,
+  type TenantProjectScope,
+} from '@helix/contracts';
 
 import type { HelixDatabase } from '../../db/schema.js';
-import { assertProjectPermission } from './authorization.js';
-import type { SecurityAuditSink } from './security-audit.js';
+import { assertCanDelegatePermissions, assertProjectPermission } from './authorization.js';
 import {
+  insertSecurityAuditEvent,
+  type SecurityAuditEvent,
+  type SecurityAuditSink,
+} from './security-audit.js';
+import {
+  hashTokenSecret,
   parseDottedSecret,
   randomSecretPart,
   randomUuidV7LikeId,
-  sha256Hex,
-  timingSafeEqualHex,
+  verifyTokenSecret,
 } from './token-secrets.js';
 
 export interface ProjectApiKeyRecord extends TenantProjectScope {
@@ -29,13 +38,22 @@ export interface ProjectApiKeyRecord extends TenantProjectScope {
 
 export interface ProjectApiKeyRepository {
   insert(record: ProjectApiKeyRecord): Promise<void>;
+  insertWithAudit?(record: ProjectApiKeyRecord, event: SecurityAuditEvent): Promise<void>;
   findById(id: string): Promise<ProjectApiKeyRecord | null>;
   findByKeyPrefix(keyPrefix: string): Promise<ProjectApiKeyRecord | null>;
+  list(input: TenantProjectScope): Promise<ProjectApiKeyRecord[]>;
   markRevoked(input: {
     readonly id: string;
     readonly revokedAt: Date;
     readonly revokedByType: string;
     readonly revokedById: string;
+  }): Promise<void>;
+  markRevokedWithAudit?(input: {
+    readonly id: string;
+    readonly revokedAt: Date;
+    readonly revokedByType: string;
+    readonly revokedById: string;
+    readonly auditEvent: SecurityAuditEvent;
   }): Promise<void>;
 }
 
@@ -48,6 +66,13 @@ export interface CreatedProjectApiKey {
   readonly id: string;
   readonly keyPrefix: string;
   readonly token: string;
+}
+
+export class ProjectApiKeyValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ProjectApiKeyValidationError';
+  }
 }
 
 export interface RevokeProjectApiKeyInput extends TenantProjectScope {
@@ -91,6 +116,16 @@ export class KyselyProjectApiKeyRepository implements ProjectApiKeyRepository {
       .execute();
   }
 
+  async insertWithAudit(
+    record: ProjectApiKeyRecord,
+    event: SecurityAuditEvent,
+  ): Promise<void> {
+    await this.db.transaction().execute(async (transaction) => {
+      await new KyselyProjectApiKeyRepository(transaction).insert(record);
+      await insertSecurityAuditEvent(transaction, event);
+    });
+  }
+
   async findById(id: string): Promise<ProjectApiKeyRecord | null> {
     const row = await this.db
       .selectFrom('project_api_keys')
@@ -111,6 +146,19 @@ export class KyselyProjectApiKeyRepository implements ProjectApiKeyRepository {
     return row === undefined ? null : toProjectApiKeyRecord(row);
   }
 
+  async list(input: TenantProjectScope): Promise<ProjectApiKeyRecord[]> {
+    const rows = await this.db
+      .selectFrom('project_api_keys')
+      .selectAll()
+      .where('tenant_id', '=', input.tenantId)
+      .where('project_id', '=', input.projectId)
+      .orderBy('created_at', 'desc')
+      .orderBy('id', 'asc')
+      .execute();
+
+    return rows.map(toProjectApiKeyRecord);
+  }
+
   async markRevoked(input: {
     readonly id: string;
     readonly revokedAt: Date;
@@ -127,6 +175,19 @@ export class KyselyProjectApiKeyRepository implements ProjectApiKeyRepository {
       })
       .where('id', '=', input.id)
       .execute();
+  }
+
+  async markRevokedWithAudit(input: {
+    readonly id: string;
+    readonly revokedAt: Date;
+    readonly revokedByType: string;
+    readonly revokedById: string;
+    readonly auditEvent: SecurityAuditEvent;
+  }): Promise<void> {
+    await this.db.transaction().execute(async (transaction) => {
+      await new KyselyProjectApiKeyRepository(transaction).markRevoked(input);
+      await insertSecurityAuditEvent(transaction, input.auditEvent);
+    });
   }
 }
 
@@ -150,7 +211,9 @@ export class ProjectApiKeyService {
     input: CreateProjectApiKeyInput,
   ): Promise<CreatedProjectApiKey> {
     assertProjectPermission(actorContext, input, 'project_api_keys:create');
-    assertNonEmptyPermissions(input.permissions);
+    assertNonBlankName(input.name);
+    assertCatalogPermissions(input.permissions);
+    assertCanDelegatePermissions(actorContext, input.permissions);
 
     const createdAt = this.now();
     const id = this.generateId();
@@ -160,9 +223,9 @@ export class ProjectApiKeyService {
       id,
       tenantId: input.tenantId,
       projectId: input.projectId,
-      name: input.name,
+      name: input.name.trim(),
       keyPrefix,
-      secretHashSha256: sha256Hex(token),
+      secretHashSha256: hashTokenSecret(token),
       permissions: [...input.permissions],
       createdByType: actorContext.principal.type,
       createdById: actorContext.principal.id,
@@ -173,8 +236,7 @@ export class ProjectApiKeyService {
       updatedAt: createdAt,
     };
 
-    await this.repository.insert(record);
-    await this.auditSink.record({
+    const auditEvent: SecurityAuditEvent = {
       id: this.generateId(),
       tenantId: input.tenantId,
       projectId: input.projectId,
@@ -187,9 +249,24 @@ export class ProjectApiKeyService {
         permissions: [...input.permissions],
       },
       occurredAt: createdAt,
-    });
+    };
+
+    if (this.repository.insertWithAudit === undefined) {
+      await this.repository.insert(record);
+      await this.auditSink.record(auditEvent);
+    } else {
+      await this.repository.insertWithAudit(record, auditEvent);
+    }
 
     return { id, keyPrefix, token };
+  }
+
+  async listProjectApiKeys(
+    actorContext: AuthContext,
+    input: TenantProjectScope,
+  ): Promise<ProjectApiKeyRecord[]> {
+    assertProjectPermission(actorContext, input, 'project_api_keys:read');
+    return this.repository.list(input);
   }
 
   async authenticateProjectApiKey(token: string): Promise<AuthContext | null> {
@@ -205,7 +282,7 @@ export class ProjectApiKeyService {
       return null;
     }
 
-    if (!timingSafeEqualHex(record.secretHashSha256, sha256Hex(parsedToken.fullSecret))) {
+    if (!await verifyTokenSecret(record.secretHashSha256, parsedToken.fullSecret)) {
       return null;
     }
 
@@ -238,13 +315,13 @@ export class ProjectApiKeyService {
     }
 
     const revokedAt = this.now();
-    await this.repository.markRevoked({
+    const revocation = {
       id: record.id,
       revokedAt,
       revokedByType: actorContext.principal.type,
       revokedById: actorContext.principal.id,
-    });
-    await this.auditSink.record({
+    };
+    const auditEvent: SecurityAuditEvent = {
       id: this.generateId(),
       tenantId: record.tenantId,
       projectId: record.projectId,
@@ -256,7 +333,14 @@ export class ProjectApiKeyService {
         keyPrefix: record.keyPrefix,
       },
       occurredAt: revokedAt,
-    });
+    };
+
+    if (this.repository.markRevokedWithAudit === undefined) {
+      await this.repository.markRevoked(revocation);
+      await this.auditSink.record(auditEvent);
+    } else {
+      await this.repository.markRevokedWithAudit({ ...revocation, auditEvent });
+    }
   }
 }
 
@@ -281,8 +365,24 @@ function toProjectApiKeyRecord(
   };
 }
 
-function assertNonEmptyPermissions(permissions: readonly Permission[]): void {
-  if (permissions.length === 0 || permissions.some((permission) => permission.trim().length === 0)) {
-    throw new Error('At least one explicit permission is required.');
+const catalogPermissions = new Set<string>(permissionCatalog);
+
+function assertCatalogPermissions(permissions: readonly Permission[]): void {
+  if (
+    permissions.length === 0 ||
+    new Set(permissions).size !== permissions.length ||
+    permissions.some((permission) => !catalogPermissions.has(permission))
+  ) {
+    throw new ProjectApiKeyValidationError(
+      'At least one permission from the Helix permission catalog is required.',
+    );
+  }
+}
+
+function assertNonBlankName(name: string): void {
+  if (name.trim().length === 0 || name.length > 128) {
+    throw new ProjectApiKeyValidationError(
+      'API key name must be non-blank and at most 128 characters.',
+    );
   }
 }

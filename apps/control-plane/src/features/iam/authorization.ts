@@ -76,3 +76,14 @@ export function assertProjectPermission(
     throw new AuthorizationError(authorization.reason);
   }
 }
+
+export function assertCanDelegatePermissions(
+  authContext: AuthContext,
+  permissions: readonly Permission[],
+): void {
+  const actorPermissions = new Set(authContext.permissions);
+
+  if (permissions.some((permission) => !actorPermissions.has(permission))) {
+    throw new AuthorizationError('missing_permission');
+  }
+}

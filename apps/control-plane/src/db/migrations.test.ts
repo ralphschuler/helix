@@ -87,6 +87,35 @@ describe('database migration runner', () => {
     await expect(readFile(path.join(getDefaultMigrationsDirectory(), '0001_base_tenant_project_schema.sql'), 'utf8')).resolves.toBe(baseMigration?.sql);
   });
 
+  it('ships local user, membership, and browser session auth without external identity state', async () => {
+    const migrations = await loadMigrationFiles(getDefaultMigrationsDirectory());
+    const authMigration = migrations.find(
+      (migration) => migration.id === '0017_local_browser_auth',
+    );
+
+    expect(authMigration).toBeDefined();
+    expect(authMigration?.sql).toContain('create table if not exists local_users');
+    expect(authMigration?.sql).toContain(
+      'create table if not exists user_project_memberships',
+    );
+    expect(authMigration?.sql).toContain('create table if not exists browser_sessions');
+    expect(authMigration?.sql).toContain('password_hash_scrypt text not null');
+    expect(authMigration?.sql).toContain('token_hash_sha256 text not null');
+    expect(authMigration?.sql).toContain('csrf_token_hash_sha256 text not null');
+    expect(authMigration?.sql).toContain('browser_sessions_membership_user_fk');
+    expect(authMigration?.sql).toContain('user_project_memberships_project_scope_fk');
+    expect(authMigration?.sql).toContain('drop column if exists stytch_organization_id');
+    expect(authMigration?.sql).not.toContain('plain_password');
+    expect(authMigration?.sql).not.toContain('session_token text');
+
+    await expect(
+      readFile(
+        path.join(getDefaultMigrationsDirectory(), '0017_local_browser_auth.sql'),
+        'utf8',
+      ),
+    ).resolves.toBe(authMigration?.sql);
+  });
+
   it('ships runtime event persistence schema with scoped outbox and inbox primitives', async () => {
     const migrations = await loadMigrationFiles(getDefaultMigrationsDirectory());
     const runtimeMigration = migrations.find(
@@ -347,5 +376,27 @@ describe('database migration runner', () => {
     expect(iamMigration?.sql).not.toContain('token_material');
 
     await expect(readFile(path.join(getDefaultMigrationsDirectory(), '0002_permission_iam_agent_tokens.sql'), 'utf8')).resolves.toBe(iamMigration?.sql);
+  });
+
+  it('accepts versioned HMAC machine-credential hashes while retaining legacy hashes for upgrade', async () => {
+    const migrations = await loadMigrationFiles(getDefaultMigrationsDirectory());
+    const hashMigration = migrations.find(
+      (migration) => migration.id === '0021_versioned_machine_credential_hashes',
+    );
+
+    expect(hashMigration).toBeDefined();
+    expect(hashMigration?.sql).toContain('project_api_keys_secret_hash_sha256_check');
+    expect(hashMigration?.sql).toContain('agents_credential_hash_sha256_check');
+    expect(hashMigration?.sql).toContain('agent_tokens_token_hash_sha256_check');
+    expect(hashMigration?.sql.match(/hmac-sha256/gu)).toHaveLength(3);
+    expect(hashMigration?.sql).toContain('(hmac-sha256:)?[a-f0-9]{64}');
+
+    await expect(readFile(
+      path.join(
+        getDefaultMigrationsDirectory(),
+        '0021_versioned_machine_credential_hashes.sql',
+      ),
+      'utf8',
+    )).resolves.toBe(hashMigration?.sql);
   });
 });
